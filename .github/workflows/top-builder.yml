@@ -1,0 +1,69 @@
+
+name: Gemini Top Quality Builder
+
+on:
+  workflow_run:
+    workflows:
+      - "Gemini Sub Builder (Github-Gemini)"
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gemini-top-builder
+  cancel-in-progress: false
+
+jobs:
+  build-top:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.workflow_run.conclusion == 'success'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install Xray
+        run: |
+          mkdir -p bin
+          curl -L \
+            https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
+            -o /tmp/xray.zip
+          unzip -o /tmp/xray.zip xray -d bin
+          chmod +x bin/xray
+          ./bin/xray version
+
+      - name: Run independent quality tester
+        env:
+          XRAY: ./bin/xray
+        run: python tester_top.py
+
+      - name: Publish Top subscription
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Github-Gemini-Top.txt
+          git add Github-Gemini-Top-plain.txt
+          git add TOP-REPORT.md
+
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+          else
+            git commit -m "[skip ci] Update Gemini Top subscription"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
