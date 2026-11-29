@@ -23,7 +23,23 @@
   "up_bytes": 524288,
   "up_max_secs": 10,
   "allowed_countries": [
-    "US", "CA", "DE", "FR", "NL", "GB", "CH", "NO", "TR", "AE", "SG", "AU", "NZ", "FI", "SE", "IE", "BE"
+    "US",
+    "CA",
+    "DE",
+    "FR",
+    "NL",
+    "GB",
+    "CH",
+    "NO",
+    "TR",
+    "AE",
+    "SG",
+    "AU",
+    "NZ",
+    "FI",
+    "SE",
+    "IE",
+    "BE"
   ],
   "subscription_urls": [
     "https://raw.githubusercontent.com/pourih/pfs-servers-list/refs/heads/main/verified.txt",
@@ -49,6 +65,7 @@
     "https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector_Py/refs/heads/main/sub/Mix/mix.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub4.txt",
     "https://raw.githubusercontent.com/10ium/V2Hub3/main/merged_base64",
-    "https://raw.githubusercontent.com/Mosifree/-FREE2CONFIG/refs/heads/main/Reality"
+    "https://raw.githubusercontent.com/Mosifree/-FREE2CONFIG/refs/heads/main/Reality",
+    "https://radarhub.top/by-protocol/vless.txt"
   ]
 }
