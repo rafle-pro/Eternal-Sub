@@ -1,8 +1,9 @@
+
 name: Gemini Sub Builder (Github-Gemini)
 
 on:
   schedule:
-    - cron: "20 5 * * *" # daily ~08:50 Tehran (UTC+3:30), odd minute avoids GitHub Actions :30 queue delays so it runs at ~09:00
+    - cron: "20 0,6,12,18 * * *"
   workflow_dispatch:
   push:
     branches: [main]
