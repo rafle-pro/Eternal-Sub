@@ -1,27 +1,43 @@
+
 {
-  "workers": 32,
+  "workers": 16,
   "base_port": 28100,
   "max_latency_ms": 5000,
   "gemini_timeout_s": 8,
   "max_configs": 20000,
   "runtime_budget_min": 90,
+
   "include_alive_no_gemini": false,
   "require_fingerprint": true,
+
   "greynoise_filter": true,
   "greynoise_block_classifications": [
     "suspicious",
     "malicious"
   ],
+
   "quality_test": true,
+
+  "latency_samples": 5,
+  "latency_min_success": 3,
+  "latency_timeout_s": 5,
+  "latency_interval_s": 0.25,
+
+  "gemini_retries": 1,
+  "gemini_retry_delay_s": 1,
+
   "ka_requests": 6,
   "ka_req_timeout": 2,
   "ka_spread": 8,
+
   "dl_bytes": 2500000,
   "dl_min_bps": 30000,
   "dl_stall_secs": 3,
   "dl_max_secs": 12,
+
   "up_bytes": 524288,
   "up_max_secs": 10,
+
   "allowed_countries": [
     "US",
     "CA",
@@ -41,6 +57,7 @@
     "IE",
     "BE"
   ],
+
   "subscription_urls": [
     "https://raw.githubusercontent.com/pourih/pfs-servers-list/refs/heads/main/verified.txt",
     "https://github.com/miladtahanian/V2RayCFGDumper/raw/refs/heads/main/sub.txt",
@@ -66,7 +83,7 @@
     "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub4.txt",
     "https://raw.githubusercontent.com/10ium/V2Hub3/main/merged_base64",
     "https://raw.githubusercontent.com/Mosifree/-FREE2CONFIG/refs/heads/main/Reality",
-    "https://radarhub.top/by-protocol/vless.txt", 
+    "https://radarhub.top/by-protocol/vless.txt",
     "https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt",
     "https://raw.githubusercontent.com/mheidari98/.proxy/main/vless",
     "https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
