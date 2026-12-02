@@ -2,14 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 Github-Gemini Subscription Builder
-Version: 2.1 - Stability & Quality Engine
+Version: 2.2 - Stability, Fidelity & Diagnostics Engine
 
 Pipeline:
-Download -> Parse -> Deduplicate -> Xray readiness
--> Multi-sample latency -> Stability analysis
+Download -> Parse & Pre-validate -> Deduplicate -> Xray readiness (with stderr capture)
+-> Multi-sample latency (fail-fast) -> Stability analysis
 -> Cloudflare trace dominant Country/IP
 -> Gemini deep check with selective retry -> Quality battery
--> GreyNoise -> Quality ranking -> Subscription output
+-> Quality ranking -> Score & Egress-IP filtering -> GreyNoise
+-> Subscription output & Diagnostic Report
 
 Python stdlib only.
 """
@@ -47,6 +48,10 @@ FLAG_WORLD = "\U0001f310"
 
 TRACE_TIME_MARKER = "\n__CF_TIME_TOTAL__:"
 
+SUPPORTED_NETWORKS = {
+    "tcp", "ws", "grpc", "http", "httpupgrade", "xhttp", "kcp",
+}
+
 DEFAULT_ALLOWED = {
     "US", "CA", "DE", "FR", "NL", "GB", "CH", "NO",
     "TR", "AE", "SG", "AU", "NZ", "FI", "SE", "IE", "BE",
@@ -56,11 +61,17 @@ UNSUPPORTED_GEMINI_COUNTRIES = {
     "RU", "IR", "CN", "KP", "CU", "SY", "BY",
 }
 
-VALID_GEMINI_REDIRECT_DOMAINS = (
+ALLOWED_GEMINI_REDIRECT_HOSTS = {
     "gemini.google.com",
     "accounts.google.com",
     "consent.google.com",
-    "google.com",
+    "myaccount.google.com",
+    "gds.google.com",
+}
+
+BLOCKED_REDIRECT_PATH_FRAGMENTS = (
+    "/sorry",
+    "/unsupported",
 )
 
 BLOCKED_PATTERNS = (
@@ -111,6 +122,18 @@ try:
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
     pass
+
+
+# ============================================================
+# CUSTOM EXCEPTIONS
+# ============================================================
+
+class XrayStartError(RuntimeError):
+    def __init__(self, status, detail=""):
+        self.status = status
+        self.detail = detail
+        msg = f"{status}: {detail}" if detail else status
+        super().__init__(msg)
 
 
 # ============================================================
@@ -170,6 +193,12 @@ def get_settings(settings, args=None):
             settings, ("latency_max_p95_ms", "ping_p95_max_ms"), 8000.0
         )
     )
+    max_jitter_raw = _pick_setting(
+        settings, ("max_jitter_ms", "latency_max_jitter_ms"), 1000.0
+    )
+    max_jitter_ms = (
+        float(max_jitter_raw) if max_jitter_raw not in (None, False) else 0.0
+    )
 
     gemini_retries = max(
         0,
@@ -205,6 +234,18 @@ def get_settings(settings, args=None):
         "require_fingerprint": bool(
             settings.get("require_fingerprint", True)
         ),
+        "allow_insecure_tls": bool(
+            settings.get("allow_insecure_tls", False)
+        ),
+        "fail_fast_latency": bool(
+            settings.get("fail_fast_latency", True)
+        ),
+        "min_quality_score": float(
+            settings.get("min_quality_score", 40.0)
+        ),
+        "dedup_egress_ip": bool(
+            settings.get("dedup_egress_ip", True)
+        ),
         "greynoise_filter": bool(settings.get("greynoise_filter", True)),
         "greynoise_block_classifications": {
             str(x).lower()
@@ -221,6 +262,7 @@ def get_settings(settings, args=None):
         "latency_timeout_s": latency_timeout_s,
         "latency_interval_s": latency_interval_s,
         "latency_max_p95_ms": latency_max_p95_ms,
+        "max_jitter_ms": max_jitter_ms,
 
         # Gemini retry (canonical keys)
         "gemini_retries": gemini_retries,
@@ -268,11 +310,38 @@ def split_host_port(value):
     value = value.strip()
 
     if value.startswith("["):
-        host, _, rest = value[1:].partition("]")
-        return host, int(rest.lstrip(":"))
+        host, sep, rest = value[1:].partition("]")
+        if not sep:
+            raise ValueError("Invalid IPv6 host")
+        return host.strip(), int(rest.lstrip(":"))
 
-    host, _, port = value.rpartition(":")
-    return host, int(port)
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        raise ValueError("Missing port")
+    return host.strip(), int(port)
+
+
+def _valid_port(port):
+    return isinstance(port, int) and 1 <= port <= 65535
+
+
+def _parse_bool_flag(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_network(net):
+    val = str(net or "tcp").strip().lower()
+    if val in ("", "raw"):
+        return "tcp"
+    if val in ("h2", "http"):
+        return "http"
+    if val in ("splithttp", "xhttp"):
+        return "xhttp"
+    return val
 
 
 def parse_params(query):
@@ -313,33 +382,77 @@ def worker_index():
 
 
 # ============================================================
-# LINK PARSERS
+# LINK PARSERS & PRE-VALIDATION
 # ============================================================
 
-def parse_vless(link):
+def _attach_transport_settings(ss, net, path, host, service_name="", mode=""):
+    if net == "ws":
+        ws = {"path": path or "/", "headers": {}}
+        if host:
+            ws["headers"]["Host"] = host
+        ss["wsSettings"] = ws
+    elif net == "grpc":
+        ss["grpcSettings"] = {
+            "serviceName": (service_name or path or "").lstrip("/"),
+            "multiMode": False,
+        }
+    elif net == "httpupgrade":
+        hu = {"path": path or "/"}
+        if host:
+            hu["host"] = host
+        ss["httpupgradeSettings"] = hu
+    elif net == "http":
+        hs = {"path": path or "/"}
+        if host:
+            hs["host"] = [host]
+        ss["httpSettings"] = hs
+    elif net == "xhttp":
+        xh = {"path": path or "/"}
+        if host:
+            xh["host"] = host
+        if mode:
+            xh["mode"] = mode
+        ss["xhttpSettings"] = xh
+
+
+def parse_vless(link, allow_insecure_override=None):
     raw = link[8:].split("#", 1)[0]
 
     if "@" not in raw:
         return None
 
     uuid, rest = raw.rsplit("@", 1)
-    hp, _, query = rest.partition("?")
+    uuid = urllib.parse.unquote(uuid).strip()
+    if not uuid:
+        return None
 
+    hp, _, query = rest.partition("?")
     addr, port = split_host_port(hp)
+    if not addr or not _valid_port(port):
+        return None
+
     p = parse_params(query)
 
-    net = p.get("type", "tcp")
-    if net in ("h2", "http"):
-        net = "http"
+    net = _normalize_network(p.get("type", "tcp"))
+    if net not in SUPPORTED_NETWORKS:
+        return None
 
-    sec = p.get("security", "none")
-    sni = p.get("sni") or addr
-    fp = p.get("fp", "")
+    sec = (p.get("security") or "none").strip().lower()
+    if sec not in ("none", "tls", "reality"):
+        return None
+
+    sni = (p.get("sni") or p.get("servername") or addr).strip()
+    fp = (p.get("fp") or "").strip()
     path = p.get("path", "/")
+    host = (p.get("host") or "").strip()
+    flow = (p.get("flow") or "").strip()
 
-    user = {"id": uuid, "encryption": "none"}
-    if p.get("flow"):
-        user["flow"] = p["flow"]
+    if flow and (net != "tcp" or sec not in ("tls", "reality")):
+        return None
+
+    user = {"id": uuid, "encryption": (p.get("encryption") or "none").strip()}
+    if flow:
+        user["flow"] = flow
 
     outbound = {
         "tag": "proxy",
@@ -360,62 +473,85 @@ def parse_vless(link):
     ss = outbound["streamSettings"]
 
     if sec == "reality":
+        pbk = (p.get("pbk") or "").strip()
+        if len(pbk) < 32:
+            return None
         ss["realitySettings"] = {
             "show": False,
             "fingerprint": fp or "chrome",
             "serverName": sni,
-            "publicKey": p.get("pbk", ""),
-            "shortId": p.get("sid", ""),
+            "publicKey": pbk,
+            "shortId": (p.get("sid") or "").strip(),
         }
     elif sec == "tls":
+        link_insecure = _parse_bool_flag(
+            p.get("allowinsecure") or p.get("insecure")
+        )
+        allow_insecure = (
+            bool(allow_insecure_override)
+            if allow_insecure_override is not None
+            else link_insecure
+        )
         tls = {
             "serverName": sni,
-            "allowInsecure": True,
+            "allowInsecure": allow_insecure,
         }
         if fp:
             tls["fingerprint"] = fp
         ss["tlsSettings"] = tls
 
-    if net == "ws":
-        ws = {"path": path, "headers": {}}
-        if p.get("host"):
-            ws["headers"]["Host"] = p["host"]
-        ss["wsSettings"] = ws
-    elif net == "grpc":
-        ss["grpcSettings"] = {
-            "serviceName": p.get("servicename", path).lstrip("/"),
-            "multiMode": False,
-        }
-    elif net == "httpupgrade":
-        hu = {"path": path}
-        if p.get("host"):
-            hu["host"] = p["host"]
-        ss["httpupgradeSettings"] = hu
-    elif net == "http":
-        hs = {"path": path}
-        if p.get("host"):
-            hs["host"] = [p["host"]]
-        ss["httpSettings"] = hs
+    _attach_transport_settings(
+        ss,
+        net=net,
+        path=path,
+        host=host,
+        service_name=p.get("servicename", path),
+        mode=p.get("mode", ""),
+    )
 
     return outbound
 
 
-def parse_vmess(link):
+def parse_vmess(link, allow_insecure_override=None):
     try:
-        obj = json.loads(b64_decode(link[8:]))
+        obj = json.loads(b64_decode(link[8:].split("#", 1)[0]))
     except Exception:
         return None
 
-    addr = obj.get("add", "")
-    if not addr:
+    if not isinstance(obj, dict):
         return None
 
-    port = int(obj.get("port", 443))
-    net = obj.get("net") or "tcp"
-    if net in ("h2", "http"):
-        net = "http"
+    addr = str(obj.get("add") or "").strip()
+    uid = str(obj.get("id") or "").strip()
+    if not addr or not uid:
+        return None
 
-    sec = obj.get("tls") or "none"
+    try:
+        port = int(obj.get("port", 443))
+    except (TypeError, ValueError):
+        return None
+
+    if not _valid_port(port):
+        return None
+
+    net = _normalize_network(obj.get("net") or "tcp")
+    if net not in SUPPORTED_NETWORKS:
+        return None
+
+    raw_tls = obj.get("tls")
+    if isinstance(raw_tls, bool):
+        sec = "tls" if raw_tls else "none"
+    else:
+        sec = str(raw_tls or "none").strip().lower()
+    if sec in ("", "0", "false", "no"):
+        sec = "none"
+    if sec not in ("none", "tls"):
+        return None
+
+    try:
+        alter_id = int(obj.get("aid") or 0)
+    except (TypeError, ValueError):
+        alter_id = 0
 
     outbound = {
         "tag": "proxy",
@@ -425,9 +561,9 @@ def parse_vmess(link):
                 "address": addr,
                 "port": port,
                 "users": [{
-                    "id": obj.get("id", ""),
-                    "alterId": int(obj.get("aid") or 0),
-                    "security": "auto",
+                    "id": uid,
+                    "alterId": alter_id,
+                    "security": str(obj.get("scy") or "auto"),
                 }],
             }]
         },
@@ -440,55 +576,67 @@ def parse_vmess(link):
     ss = outbound["streamSettings"]
 
     if sec == "tls":
+        link_insecure = _parse_bool_flag(
+            obj.get("allowInsecure")
+            if "allowInsecure" in obj
+            else obj.get("insecure")
+        )
+        allow_insecure = (
+            bool(allow_insecure_override)
+            if allow_insecure_override is not None
+            else link_insecure
+        )
         tls = {
-            "serverName": obj.get("sni") or obj.get("host") or addr,
-            "allowInsecure": True,
+            "serverName": str(
+                obj.get("sni") or obj.get("host") or addr
+            ).strip(),
+            "allowInsecure": allow_insecure,
         }
         if obj.get("fp"):
-            tls["fingerprint"] = obj["fp"]
+            tls["fingerprint"] = str(obj["fp"]).strip()
         ss["tlsSettings"] = tls
 
-    if net == "ws":
-        ws = {"path": obj.get("path") or "/", "headers": {}}
-        if obj.get("host"):
-            ws["headers"]["Host"] = obj["host"]
-        ss["wsSettings"] = ws
-    elif net == "grpc":
-        ss["grpcSettings"] = {
-            "serviceName": (obj.get("path") or "").lstrip("/"),
-            "multiMode": False,
-        }
-    elif net == "http":
-        hs = {"path": obj.get("path") or "/"}
-        if obj.get("host"):
-            hs["host"] = [obj["host"]]
-        ss["httpSettings"] = hs
+    _attach_transport_settings(
+        ss,
+        net=net,
+        path=str(obj.get("path") or "/"),
+        host=str(obj.get("host") or "").strip(),
+        service_name=str(obj.get("path") or ""),
+    )
 
     return outbound
 
 
-def parse_trojan(link):
+def parse_trojan(link, allow_insecure_override=None):
     raw = link[9:].split("#", 1)[0]
 
     if "@" not in raw:
         return None
 
     password, rest = raw.rsplit("@", 1)
-    hp, _, query = rest.partition("?")
+    password = urllib.parse.unquote(password).strip()
+    if not password:
+        return None
 
+    hp, _, query = rest.partition("?")
     addr, port = split_host_port(hp)
+    if not addr or not _valid_port(port):
+        return None
+
     p = parse_params(query)
 
-    net = p.get("type", "tcp")
-    if net in ("h2", "http"):
-        net = "http"
+    net = _normalize_network(p.get("type", "tcp"))
+    if net not in SUPPORTED_NETWORKS:
+        return None
 
-    tls = {
-        "serverName": p.get("sni") or addr,
-        "allowInsecure": True,
-    }
-    if p.get("fp"):
-        tls["fingerprint"] = p["fp"]
+    sec = (p.get("security") or "tls").strip().lower()
+    if sec not in ("none", "tls", "reality"):
+        return None
+
+    sni = (p.get("sni") or p.get("peer") or addr).strip()
+    fp = (p.get("fp") or "").strip()
+    path = p.get("path", "/")
+    host = (p.get("host") or "").strip()
 
     outbound = {
         "tag": "proxy",
@@ -497,26 +645,53 @@ def parse_trojan(link):
             "servers": [{
                 "address": addr,
                 "port": port,
-                "password": urllib.parse.unquote(password),
+                "password": password,
             }]
         },
         "streamSettings": {
             "network": net,
-            "security": "tls",
-            "tlsSettings": tls,
+            "security": sec,
         },
     }
 
-    if net == "ws":
-        ws = {"path": p.get("path", "/"), "headers": {}}
-        if p.get("host"):
-            ws["headers"]["Host"] = p["host"]
-        outbound["streamSettings"]["wsSettings"] = ws
-    elif net == "http":
-        hs = {"path": p.get("path", "/")}
-        if p.get("host"):
-            hs["host"] = [p["host"]]
-        outbound["streamSettings"]["httpSettings"] = hs
+    ss = outbound["streamSettings"]
+
+    if sec == "reality":
+        pbk = (p.get("pbk") or "").strip()
+        if len(pbk) < 32:
+            return None
+        ss["realitySettings"] = {
+            "show": False,
+            "fingerprint": fp or "chrome",
+            "serverName": sni,
+            "publicKey": pbk,
+            "shortId": (p.get("sid") or "").strip(),
+        }
+    elif sec == "tls":
+        link_insecure = _parse_bool_flag(
+            p.get("allowinsecure") or p.get("insecure")
+        )
+        allow_insecure = (
+            bool(allow_insecure_override)
+            if allow_insecure_override is not None
+            else link_insecure
+        )
+        tls = {
+            "serverName": sni,
+            "allowInsecure": allow_insecure,
+        }
+        if fp:
+            tls["fingerprint"] = fp
+        ss["tlsSettings"] = tls
+
+    _attach_transport_settings(
+        ss,
+        net=net,
+        path=path,
+        host=host,
+        service_name=p.get("servicename", path),
+        mode=p.get("mode", ""),
+    )
 
     return outbound
 
@@ -528,15 +703,38 @@ PARSERS = {
 }
 
 
-def link_outbound(link):
+def link_outbound(link, allow_insecure_override=None):
     for scheme, parser in PARSERS.items():
         if link.startswith(scheme):
             try:
-                return parser(link)
+                return parser(
+                    link, allow_insecure_override=allow_insecure_override
+                )
             except Exception:
                 return None
 
     return None
+
+
+def describe_link_profile(link):
+    outbound = link_outbound(link)
+    if not outbound:
+        return "unknown", "none", "unknown", "other"
+
+    proto = outbound.get("protocol", "unknown")
+    ss = outbound.get("streamSettings", {})
+    sec = ss.get("security", "none")
+    net = ss.get("network", "tcp")
+
+    port = 0
+    settings = outbound.get("settings", {})
+    if "vnext" in settings and settings["vnext"]:
+        port = int(settings["vnext"][0].get("port", 0))
+    elif "servers" in settings and settings["servers"]:
+        port = int(settings["servers"][0].get("port", 0))
+
+    port_bucket = "443" if port == 443 else "other"
+    return proto, sec, net, port_bucket
 
 
 # ============================================================
@@ -602,10 +800,15 @@ def dedup_signature(link):
     if link.startswith("vmess://"):
         try:
             obj = json.loads(b64_decode(body[8:]))
-            fp = (obj.get("fp") or "").strip().lower()
+            fp = str(obj.get("fp") or "").strip().lower()
+            net = _normalize_network(obj.get("net") or "tcp")
+            tls = str(obj.get("tls") or "none").strip().lower()
+            sni = str(obj.get("sni") or "").strip().lower()
+            host = str(obj.get("host") or "").strip().lower()
+            path = str(obj.get("path") or "/").strip()
             return (
                 f"vmess://{obj.get('add')}:{obj.get('port')}:"
-                f"{obj.get('id')}:fp={fp}"
+                f"{obj.get('id')}|{net}|{tls}|{sni}|{host}|{path}|fp={fp}"
             )
         except Exception:
             return body
@@ -648,7 +851,7 @@ def fp_priority(link):
             return (100, 1)
 
         real = obj.get("tls") == "reality"
-        fp = (obj.get("fp") or ("chrome" if real else "")).lower()
+        fp = str(obj.get("fp") or ("chrome" if real else "")).lower()
         rank = _FP_PRIORITY.get(fp, 10) if fp else 100
         return (rank, 0 if real else 1)
 
@@ -668,9 +871,14 @@ def base_signature(link):
     if link.startswith("vmess://"):
         try:
             obj = json.loads(b64_decode(body[8:]))
+            net = _normalize_network(obj.get("net") or "tcp")
+            tls = str(obj.get("tls") or "none").strip().lower()
+            sni = str(obj.get("sni") or "").strip().lower()
+            host = str(obj.get("host") or "").strip().lower()
+            path = str(obj.get("path") or "/").strip()
             return (
                 f"vmess://{obj.get('add')}:{obj.get('port')}:"
-                f"{obj.get('id')}"
+                f"{obj.get('id')}|{net}|{tls}|{sni}|{host}|{path}"
             )
         except Exception:
             return body
@@ -695,7 +903,7 @@ def base_signature(link):
                 f"reality://{uuid}@{port}?"
                 f"pbk={p.get('pbk')}&sid={p.get('sid', '')}"
                 f"&sni={p.get('sni', '')}&flow={p.get('flow', '')}"
-                f"&net={p.get('type', 'tcp')}"
+                f"&net={_normalize_network(p.get('type', 'tcp'))}"
             )
 
         clean = "&".join(
@@ -721,6 +929,29 @@ def deduplicate_by_fp_priority(items):
             best[sig] = (pri, item)
 
     return [best[sig][1] for sig in order]
+
+
+def deduplicate_by_egress_ip(ranked_nodes):
+    """
+    Keep only the highest-ranked node per unique egress IP.
+    Nodes with empty IP are preserved.
+    """
+    seen_ips = set()
+    kept = []
+    removed = []
+
+    for node in ranked_nodes:
+        ip = (node.get("ip") or "").strip()
+        if not ip:
+            kept.append(node)
+            continue
+        if ip in seen_ips:
+            removed.append(node)
+        else:
+            seen_ips.add(ip)
+            kept.append(node)
+
+    return kept, removed
 
 
 # ============================================================
@@ -752,8 +983,17 @@ def content_to_links(content):
     ]
 
 
+def _format_download_error(exc):
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    if isinstance(exc, urllib.error.URLError):
+        return f"URL_ERR ({str(exc.reason)[:30]})"
+    return type(exc).__name__
+
+
 def collect_items(urls, require_fp=True):
     contents = {}
+    errors = {}
 
     def grab(url):
         error = None
@@ -772,7 +1012,9 @@ def collect_items(urls, require_fp=True):
             if error is None:
                 contents[url] = content
             else:
-                tprint(f"[!] Download failed: {url} ({error})")
+                short_err = _format_download_error(error)
+                errors[url] = short_err
+                tprint(f"[!] Download failed: {url} ({short_err})")
 
     seen = set()
     items = []
@@ -780,15 +1022,27 @@ def collect_items(urls, require_fp=True):
 
     for url in urls:
         if url not in contents:
+            stats.append({
+                "url": url,
+                "status": errors.get(url, "DOWNLOAD_ERROR"),
+                "fetched": 0,
+                "unique": 0,
+                "alive": 0,
+                "gemini": 0,
+                "final": 0,
+                "no_fp": 0,
+            })
             continue
 
         links = content_to_links(contents[url])
         st = {
             "url": url,
+            "status": "OK",
             "fetched": len(links),
             "unique": 0,
             "alive": 0,
             "gemini": 0,
+            "final": 0,
             "no_fp": 0,
         }
         stats.append(st)
@@ -808,10 +1062,14 @@ def collect_items(urls, require_fp=True):
                 "sub": url,
                 "name": link_remark(raw, f"node_{len(items) + 1}"),
             })
-            st["unique"] += 1
 
     before = len(items)
     items = deduplicate_by_fp_priority(items)
+
+    # Reconcile per-subscription unique count after pass-2 dedup
+    unique_by_sub = Counter(item["sub"] for item in items)
+    for st in stats:
+        st["unique"] = unique_by_sub.get(st["url"], 0)
 
     if before > len(items):
         tprint(
@@ -852,10 +1110,12 @@ def load_local_configs(path, require_fp=True):
 
     return items, [{
         "url": label,
+        "status": "OK",
         "fetched": len(links),
         "unique": len(items),
         "alive": 0,
         "gemini": 0,
+        "final": 0,
         "no_fp": no_fp,
     }]
 
@@ -863,6 +1123,34 @@ def load_local_configs(path, require_fp=True):
 # ============================================================
 # PROCESS & TCP PORT READINESS PROBE
 # ============================================================
+
+def _process_exited(proc):
+    if proc is None:
+        return False
+    rc = proc.poll()
+    return isinstance(rc, int)
+
+
+def _read_stderr_snippet(err_path, max_len=140):
+    if not err_path or not os.path.isfile(err_path):
+        return ""
+    try:
+        with open(err_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = f.read(1024)
+    except OSError:
+        return ""
+
+    for line in raw.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        # Strip timestamp / file path noise for aggregation
+        clean = re.sub(r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(\.\d+)?\s*", "", clean)
+        clean = re.sub(r"\[[^\]]+\]\s*", "", clean)
+        if clean:
+            return clean[:max_len]
+    return ""
+
 
 def wait_for_port(
     port, timeout=4.0, host="127.0.0.1", poll_interval=0.1, proc=None
@@ -874,7 +1162,7 @@ def wait_for_port(
     deadline = time.monotonic() + float(timeout)
 
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
+        if _process_exited(proc):
             return False
 
         remaining = deadline - time.monotonic()
@@ -896,20 +1184,43 @@ def wait_for_port(
     return False
 
 
-def start_xray(xray_path, cfg_path, port, timeout=4.0):
-    proc = subprocess.Popen(
-        [xray_path, "run", "-c", cfg_path],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+def start_xray(xray_path, cfg_path, port, timeout=4.0, err_path=None):
+    err_file = None
+    try:
+        if err_path:
+            err_file = open(err_path, "wb")
+            stderr_target = err_file
+        else:
+            stderr_target = subprocess.DEVNULL
+
+        proc = subprocess.Popen(
+            [xray_path, "run", "-c", cfg_path],
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_target,
+        )
+    finally:
+        if err_file is not None:
+            try:
+                err_file.close()
+            except OSError:
+                pass
 
     if not wait_for_port(port, timeout=timeout, proc=proc):
-        proc.kill()
+        exited = _process_exited(proc)
+        if not exited:
+            proc.kill()
         try:
             proc.wait(timeout=2)
         except Exception:
             pass
-        raise RuntimeError("XRAY_PORT_NOT_READY")
+
+        snippet = _read_stderr_snippet(err_path)
+        if exited:
+            raise XrayStartError("XRAY_CONFIG_ERROR", snippet)
+        raise XrayStartError(
+            "XRAY_PORT_TIMEOUT",
+            snippet or "XRAY_PORT_NOT_READY",
+        )
 
     return proc
 
@@ -987,7 +1298,7 @@ def fetch_cloudflare_trace(port, timeout=8):
 
 
 # ============================================================
-# MULTI-SAMPLE LATENCY ENGINE
+# MULTI-SAMPLE LATENCY ENGINE (WITH FAIL-FAST)
 # ============================================================
 
 def compute_p95(samples):
@@ -1010,6 +1321,7 @@ def compute_latency_stats(
     min_success,
     max_latency_ms,
     max_p95_ms=8000.0,
+    max_jitter_ms=None,
 ):
     clean = [
         float(v) for v in samples
@@ -1050,6 +1362,12 @@ def compute_latency_stats(
         reject_reason = "HIGH_LATENCY"
     elif p95_val > float(max_p95_ms):
         reject_reason = "UNSTABLE"
+    elif (
+        max_jitter_ms is not None
+        and float(max_jitter_ms) > 0.0
+        and jitter_val > float(max_jitter_ms)
+    ):
+        reject_reason = "HIGH_JITTER"
 
     return {
         "samples": clean,
@@ -1094,12 +1412,17 @@ def measure_latency(port, cfg):
     max_p95_ms = float(
         cfg.get("latency_max_p95_ms", cfg.get("ping_p95_max_ms", 8000.0))
     )
+    max_jitter_ms = cfg.get("max_jitter_ms", None)
+    fail_fast = bool(cfg.get("fail_fast_latency", True))
 
     samples = []
     trace_records = []
     probe_timeouts = 0
+    probe_conn_errors = 0
+    probes_run = 0
 
     for index in range(count):
+        probes_run += 1
         rc, output = curl_run([
             "-s",
             "-m", str(timeout_s),
@@ -1110,8 +1433,9 @@ def measure_latency(port, cfg):
 
         if rc == 28:
             probe_timeouts += 1
-
-        if rc == 0:
+        elif rc != 0:
+            probe_conn_errors += 1
+        else:
             body, time_str = _parse_latency_probe_output(output)
             try:
                 elapsed_ms = float(time_str) * 1000.0
@@ -1121,8 +1445,14 @@ def measure_latency(port, cfg):
                         loc, ip = parse_cloudflare_trace(body)
                         if loc or ip:
                             trace_records.append((loc, ip))
+                else:
+                    probe_conn_errors += 1
             except ValueError:
-                pass
+                probe_conn_errors += 1
+
+        remaining_probes = count - (index + 1)
+        if fail_fast and (len(samples) + remaining_probes < minimum):
+            break
 
         if index < count - 1 and interval_s > 0.0:
             time.sleep(interval_s)
@@ -1133,13 +1463,22 @@ def measure_latency(port, cfg):
         min_success=minimum,
         max_latency_ms=max_latency_ms,
         max_p95_ms=max_p95_ms,
+        max_jitter_ms=max_jitter_ms,
     )
+
+    if stats["reject_reason"] == "PING_FAILURE":
+        if probe_timeouts > 0 and probe_timeouts >= probe_conn_errors:
+            stats["reject_reason"] = "PING_TIMEOUT"
+        elif probe_conn_errors > 0:
+            stats["reject_reason"] = "PING_CONN_ERROR"
 
     dominant_loc, dominant_ip = resolve_dominant_country_ip(trace_records)
     stats["trace_records"] = trace_records
     stats["dominant_loc"] = dominant_loc
     stats["dominant_ip"] = dominant_ip
     stats["probe_timeouts"] = probe_timeouts
+    stats["probe_conn_errors"] = probe_conn_errors
+    stats["probes_run"] = probes_run
     return stats
 
 
@@ -1341,13 +1680,33 @@ def extract_google_loc(body):
 
 
 def is_valid_gemini_redirect(location):
-    loc_lower = (location or "").strip().lower()
-    if not loc_lower:
+    """
+    Validate Gemini redirect destination using strict hostname & path checks.
+    Rejects Google CAPTCHA/bot-block (/sorry), support.google.com, and
+    arbitrary third-party hosts.
+    """
+    raw = (location or "").strip()
+    if not raw:
         return False
-    return (
-        "support.google.com" not in loc_lower
-        and any(dom in loc_lower for dom in VALID_GEMINI_REDIRECT_DOMAINS)
-    )
+
+    parsed = urllib.parse.urlparse(raw)
+    path_lower = (parsed.path or "").lower()
+
+    if any(frag in path_lower for frag in BLOCKED_REDIRECT_PATH_FRAGMENTS):
+        return False
+
+    # Allow relative redirect on gemini.google.com if not a blocked path
+    if not parsed.scheme and raw.startswith("/") and not raw.startswith("//"):
+        return True
+
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+
+    host = (parsed.hostname or "").lower()
+    if not host or host == "support.google.com":
+        return False
+
+    return host in ALLOWED_GEMINI_REDIRECT_HOSTS
 
 
 def gemini_check(port, cfg):
@@ -1393,7 +1752,7 @@ def gemini_check(port, cfg):
                 continue
             return False, last_status, ""
 
-        # 2. Extract geo-block / Google country signals before any retry
+        # 2. Definitive geo-block / Google country signals -> NO retry
         body_lower = body.lower()
         blocked = any(pattern in body_lower for pattern in BLOCKED_PATTERNS)
         google_loc = extract_google_loc(body)
@@ -1408,17 +1767,16 @@ def gemini_check(port, cfg):
             ):
                 geo_ok = False
 
-        # Definitive geo-block must NOT be retried
         if blocked or not geo_ok:
             return False, "GEMINI_BLOCKED", google_loc
 
-        # Definitive redirect must NOT be retried
+        # 3. Definitive redirect -> NO retry
         if code in REDIRECT_HTTP_CODES:
             if rc == 0 and is_valid_gemini_redirect(location):
                 return True, "PASS_GEMINI", google_loc
             return False, "GEMINI_BLOCKED", google_loc
 
-        # 3. Transient transport error -> retry
+        # 4. Transient transport error -> retry
         if rc != 0:
             last_status = (
                 "GEMINI_TIMEOUT" if rc == 28 else f"GEMINI_NET_ERR_{rc}"
@@ -1429,11 +1787,10 @@ def gemini_check(port, cfg):
                 continue
             return False, last_status, last_google_loc
 
-        # 4. Definitive HTTP 200 evaluation
+        # 5. Definitive HTTP 200 evaluation
         if code == "200" and len(body) > MIN_GEMINI_HTML_LEN:
             return True, "PASS_GEMINI", google_loc
 
-        # Any other definitive HTTP response (e.g., 403/404/short 200) -> no retry
         return False, "GEMINI_BLOCKED", google_loc
 
     return False, last_status, last_google_loc
@@ -1447,8 +1804,14 @@ def test_config(xray_path, item, cfg, workdir):
     idx = worker_index()
     port = cfg["base_port"] + idx
     cfg_path = os.path.join(workdir, f"xray_w{idx}.json")
+    err_path = os.path.join(workdir, f"xray_w{idx}.err")
 
-    outbound = link_outbound(item["raw"])
+    allow_insecure_override = (
+        True if cfg.get("allow_insecure_tls", False) else None
+    )
+    outbound = link_outbound(
+        item["raw"], allow_insecure_override=allow_insecure_override
+    )
 
     result = {
         **item,
@@ -1468,12 +1831,15 @@ def test_config(xray_path, item, cfg, workdir):
             cfg.get("latency_samples", cfg.get("ping_samples", 5))
         ),
         "probe_timeouts": 0,
+        "probe_conn_errors": 0,
+        "probes_run": 0,
         "samples": [],
         "gemini": False,
         "google_loc": "",
         "quality_ok": True,
         "q_fail": "",
         "quality_score": 0.0,
+        "xray_error": "",
     }
 
     if outbound is None:
@@ -1481,7 +1847,7 @@ def test_config(xray_path, item, cfg, workdir):
         return result
 
     xray_config = {
-        "log": {"loglevel": "none"},
+        "log": {"loglevel": "error"},
         "inbounds": [{
             "port": port,
             "listen": "127.0.0.1",
@@ -1508,6 +1874,7 @@ def test_config(xray_path, item, cfg, workdir):
             cfg_path,
             port,
             timeout=cfg.get("xray_ready_timeout_s", 4.0),
+            err_path=err_path,
         )
 
         # Multi-sample latency & stability
@@ -1517,6 +1884,8 @@ def test_config(xray_path, item, cfg, workdir):
             "latency_samples_ok": latency["latency_samples_ok"],
             "latency_samples_total": latency["latency_samples_total"],
             "probe_timeouts": latency.get("probe_timeouts", 0),
+            "probe_conn_errors": latency.get("probe_conn_errors", 0),
+            "probes_run": latency.get("probes_run", 0),
             "success_rate": latency["success_rate"],
             "median": latency["median"],
             "median_ping": latency["median_ping"],
@@ -1530,9 +1899,7 @@ def test_config(xray_path, item, cfg, workdir):
             result["status"] = latency["reject_reason"] or "UNSTABLE"
             return result
 
-        # Country and egress IP:
-        # Use dominant mode from successful latency trace probes when available;
-        # fall back to independent Cloudflare trace probe otherwise.
+        # Country and egress IP: dominant mode from trace probes, fallback to trace
         country = latency.get("dominant_loc", "")
         ip = latency.get("dominant_ip", "")
 
@@ -1593,26 +1960,32 @@ def test_config(xray_path, item, cfg, workdir):
         result["quality_score"] = calculate_quality_score(result)
         return result
 
+    except XrayStartError as exc:
+        result["status"] = exc.status
+        result["xray_error"] = exc.detail
+        return result
+
     except Exception as exc:
-        result["status"] = (
-            "XRAY_START_FAILURE"
-            if "XRAY_PORT_NOT_READY" in str(exc)
-            else "ERROR"
-        )
+        if "XRAY_PORT_NOT_READY" in str(exc):
+            result["status"] = "XRAY_PORT_TIMEOUT"
+        else:
+            result["status"] = "ERROR"
         return result
 
     finally:
         if proc is not None:
-            proc.kill()
+            if not _process_exited(proc):
+                proc.kill()
             try:
                 proc.wait(timeout=3)
             except Exception:
                 pass
 
-        try:
-            os.remove(cfg_path)
-        except OSError:
-            pass
+        for temp_path in (cfg_path, err_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
 
 
 # ============================================================
@@ -1713,7 +2086,6 @@ def run_bounded_tests(
                     budget_exhausted = True
 
         if pending:
-            # Collect already-completed futures and cancel queued ones
             for future in list(pending.keys()):
                 if future.done():
                     collect_future(future)
@@ -1721,7 +2093,6 @@ def run_bounded_tests(
                     pending.pop(future, None)
                     cancelled += 1
 
-            # Brief controlled drain for tasks near completion
             if pending and shutdown_grace_s > 0:
                 done_in_grace, _ = concurrent.futures.wait(
                     list(pending.keys()),
@@ -1845,7 +2216,7 @@ def filter_greynoise(candidates, blocked, workers=5):
 
 
 # ============================================================
-# ELIGIBILITY, GROUPING & SUBSCRIPTION ASSEMBLY
+# ELIGIBILITY, GROUPING, POST-FILTERING & SUBSCRIPTION ASSEMBLY
 # ============================================================
 
 def categorize_and_rank_results(results, cfg):
@@ -1880,6 +2251,47 @@ def categorize_and_rank_results(results, cfg):
         rank_results(iran_ok),
         rank_results(alive_only),
     )
+
+
+def refine_ranked_groups(gemini_ok, iran_ok, alive_only, cfg):
+    """
+    Apply optional min_quality_score floor (for Gemini & alive-only) and
+    egress IP deduplication (keeping highest-ranked node per egress IP).
+    Iran nodes are preserved from score cutoff and only deduplicated by IP.
+    """
+    min_score = float(cfg.get("min_quality_score", 0.0) or 0.0)
+    dedup_ip = bool(cfg.get("dedup_egress_ip", True))
+
+    low_score_removed = []
+
+    if min_score > 0.0:
+        gem_kept = []
+        for r in gemini_ok:
+            if float(r.get("quality_score", 0.0)) >= min_score:
+                gem_kept.append(r)
+            else:
+                low_score_removed.append(r)
+        gemini_ok = gem_kept
+
+        alive_kept = []
+        for r in alive_only:
+            if float(r.get("quality_score", 0.0)) >= min_score:
+                alive_kept.append(r)
+            else:
+                low_score_removed.append(r)
+        alive_only = alive_kept
+
+    ip_dup_removed = []
+    if dedup_ip:
+        gemini_ok, gem_dup = deduplicate_by_egress_ip(gemini_ok)
+        iran_ok, ir_dup = deduplicate_by_egress_ip(iran_ok)
+        alive_only, al_dup = deduplicate_by_egress_ip(alive_only)
+        ip_dup_removed = gem_dup + ir_dup + al_dup
+
+    return gemini_ok, iran_ok, alive_only, {
+        "low_score_rejects": len(low_score_removed),
+        "egress_ip_dedup": len(ip_dup_removed),
+    }
 
 
 def apply_greynoise_to_groups(gemini_ok, iran_ok, alive_only, cfg):
@@ -1944,8 +2356,17 @@ def build_final_subscription(gemini_ok, iran_ok, alive_only, cfg):
 # ============================================================
 
 def sub_short_name(url):
+    if url.startswith("local:"):
+        return url[:42]
+
     match = re.search(r"github(?:usercontent)?\.com/([^/]+)/", url)
-    owner = match.group(1) + "/" if match else ""
+    if match:
+        owner = match.group(1) + "/"
+    else:
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").replace("www.", "")
+        owner = (host + "/") if host else ""
+
     tail = [part for part in url.rstrip("/").split("/") if part]
     return (owner + (tail[-1] if tail else ""))[:42]
 
@@ -1960,8 +2381,11 @@ def build_summary(
     cfg,
     sched_stats,
     started_mono,
+    refine_stats=None,
 ):
+    refine_stats = refine_stats or {}
     allowed_countries = cfg.get("allowed_countries", DEFAULT_ALLOWED)
+
     alive_count = sum(1 for r in results if r.get("alive"))
     allowed_country_count = sum(
         1 for r in results
@@ -1977,23 +2401,49 @@ def build_summary(
         if r.get("alive") and not r.get("quality_ok")
     )
 
-    valid_latency = [
-        r for r in results
-        if float(r.get("median_ping", r.get("median", 0.0)) or 0.0) > 0.0
-    ]
+    status_counts = Counter(r.get("status", "UNKNOWN") for r in results)
 
-    timeout_nodes = sum(
+    qfail_reasons = Counter(
+        r.get("q_fail") or "unknown"
+        for r in results
+        if r.get("alive") and not r.get("quality_ok")
+    )
+
+    xray_errors = Counter(
+        r.get("xray_error")
+        for r in results
+        if r.get("xray_error")
+    )
+
+    # True timeouts only (excludes XRAY_CONFIG_ERROR and PING_CONN_ERROR)
+    true_timeout_nodes = sum(
         1 for r in results
-        if r.get("status") in ("XRAY_START_FAILURE", "GEMINI_TIMEOUT")
-        or (
-            r.get("status") == "PING_FAILURE"
-            and r.get("probe_timeouts", 0) > 0
+        if r.get("status") in (
+            "XRAY_PORT_TIMEOUT",
+            "PING_TIMEOUT",
+            "GEMINI_TIMEOUT",
         )
     )
     in_flight_timeout = int(sched_stats.get("in_flight_timeout", 0))
     cancelled = int(sched_stats.get("cancelled", 0))
     unsubmitted = int(sched_stats.get("unsubmitted", 0))
     budget_exhausted = bool(sched_stats.get("budget_exhausted", False))
+
+    valid_latency = [
+        r for r in results
+        if float(r.get("median_ping", r.get("median", 0.0)) or 0.0) > 0.0
+    ]
+
+    final_nodes = (
+        list(gemini_ok)
+        + list(iran_ok)
+        + (list(alive_only) if cfg.get("include_alive_no_gemini", False) else [])
+    )
+    profile_counts = Counter(
+        describe_link_profile(n["raw"])
+        for n in final_nodes
+        if n.get("raw")
+    )
 
     elapsed_s = max(0.0, time.monotonic() - started_mono)
     budget_min = float(cfg.get("runtime_budget_min", 90.0))
@@ -2008,6 +2458,8 @@ def build_summary(
         "iran_alive": iran_alive_count,
         "raw_gemini": raw_gemini,
         "quality_rejects": quality_rejects,
+        "low_score_rejects": int(refine_stats.get("low_score_rejects", 0)),
+        "egress_ip_dedup": int(refine_stats.get("egress_ip_dedup", 0)),
         "gn_excluded": len(gn_excluded),
         "in_sub": len(final_links),
         "final_gemini": len(gemini_ok),
@@ -2015,7 +2467,12 @@ def build_summary(
         "final_alive_only": (
             len(alive_only) if cfg.get("include_alive_no_gemini", False) else 0
         ),
-        "timeouts": timeout_nodes + in_flight_timeout,
+        "timeouts": true_timeout_nodes + in_flight_timeout,
+        "xray_config_errors": status_counts.get("XRAY_CONFIG_ERROR", 0),
+        "xray_port_timeouts": status_counts.get("XRAY_PORT_TIMEOUT", 0),
+        "ping_timeouts": status_counts.get("PING_TIMEOUT", 0),
+        "ping_conn_errors": status_counts.get("PING_CONN_ERROR", 0),
+        "gemini_timeouts": status_counts.get("GEMINI_TIMEOUT", 0),
         "in_flight_timeout": in_flight_timeout,
         "cancelled": cancelled,
         "unsubmitted": unsubmitted,
@@ -2023,6 +2480,10 @@ def build_summary(
         "budget_min": budget_min,
         "budget_pct": budget_pct,
         "budget_exhausted": budget_exhausted,
+        "status_counts": dict(status_counts),
+        "qfail_reasons": dict(qfail_reasons),
+        "top_xray_errors": xray_errors.most_common(5),
+        "profile_counts": profile_counts.most_common(),
         "median_ping": round(
             statistics.median([
                 float(r.get("median_ping", r.get("median", 0.0)))
@@ -2085,8 +2546,13 @@ def write_report(
         else "WITHIN BUDGET"
     )
 
+    qfail_detail = ", ".join(
+        f"{k}={v}"
+        for k, v in sorted((summary.get("qfail_reasons") or {}).items())
+    )
+
     lines = [
-        "# Github-Gemini — Build Report",
+        "# Github-Gemini — Build Report (v2.2)",
         "",
         f"- **Run:** {run_link}",
         f"- **Date UTC:** {time.strftime('%Y-%m-%d %H:%M')}",
@@ -2104,16 +2570,34 @@ def write_report(
         f"- Allowed country: {summary.get('allowed_country', 0)}",
         f"- Iran alive: {summary.get('iran_alive', 0)}",
         f"- Gemini pass: {summary['raw_gemini']}",
-        f"- Quality fail: {summary['quality_rejects']}",
+        (
+            f"- Quality fail: {summary['quality_rejects']}"
+            + (f" ({qfail_detail})" if qfail_detail else "")
+        ),
+        f"- Low score reject: {summary.get('low_score_rejects', 0)}",
+        f"- Egress IP dedup: {summary.get('egress_ip_dedup', 0)}",
         f"- GreyNoise reject: {summary['gn_excluded']}",
-        f"- Timeouts: {summary.get('timeouts', 0)} "
-        f"(in-flight at deadline: {summary.get('in_flight_timeout', 0)})",
-        f"- Cancelled: {summary.get('cancelled', 0)} "
-        f"(unsubmitted after deadline: {summary.get('unsubmitted', 0)})",
-        f"- Final subscription: {summary['in_sub']} "
-        f"(Gemini: {summary.get('final_gemini', len(gemini_nodes))}, "
-        f"Iran: {summary.get('final_iran', len(iran_nodes or []))}, "
-        f"Alive-only: {summary.get('final_alive_only', 0)})",
+        (
+            f"- Timeouts: {summary.get('timeouts', 0)} "
+            f"(ping={summary.get('ping_timeouts', 0)}, "
+            f"xray_port={summary.get('xray_port_timeouts', 0)}, "
+            f"gemini={summary.get('gemini_timeouts', 0)}, "
+            f"in-flight={summary.get('in_flight_timeout', 0)})"
+        ),
+        (
+            f"- Xray config errors: {summary.get('xray_config_errors', 0)} | "
+            f"Ping conn errors: {summary.get('ping_conn_errors', 0)}"
+        ),
+        (
+            f"- Cancelled: {summary.get('cancelled', 0)} "
+            f"(unsubmitted after deadline: {summary.get('unsubmitted', 0)})"
+        ),
+        (
+            f"- Final subscription: {summary['in_sub']} "
+            f"(Gemini: {summary.get('final_gemini', len(gemini_nodes))}, "
+            f"Iran: {summary.get('final_iran', len(iran_nodes or []))}, "
+            f"Alive-only: {summary.get('final_alive_only', 0)})"
+        ),
         "",
         "## Latency and stability",
         "",
@@ -2122,6 +2606,47 @@ def write_report(
         f"- Median jitter: {summary['median_jitter']} ms",
         f"- Mean probe success rate: {summary.get('avg_success_rate', 0.0) * 100:.1f}%",
         f"- Mean Gemini quality score: {summary.get('avg_quality_score', 0.0)}",
+        "",
+        "## Failure and status breakdown",
+        "",
+        "| Status | Count |",
+        "|---|---:|",
+    ]
+
+    for status_name, count in sorted(
+        (summary.get("status_counts") or {}).items(),
+        key=lambda kv: (-kv[1], kv[0]),
+    ):
+        lines.append(f"| {status_name} | {count} |")
+
+    top_xray_errors = summary.get("top_xray_errors") or []
+    if top_xray_errors:
+        lines += [
+            "",
+            "## Top Xray startup errors",
+            "",
+            "| Error | Count |",
+            "|---|---:|",
+        ]
+        for err_msg, count in top_xray_errors:
+            safe_msg = str(err_msg).replace("|", "/")
+            lines.append(f"| {safe_msg} | {count} |")
+
+    profile_counts = summary.get("profile_counts") or []
+    if profile_counts:
+        lines += [
+            "",
+            "## Final subscription profile breakdown",
+            "",
+            "| Protocol | Security | Network | Port | Count |",
+            "|---|---|---|---|---:|",
+        ]
+        for (proto, sec, net, port_b), count in profile_counts:
+            lines.append(
+                f"| {proto} | {sec} | {net} | {port_b} | {count} |"
+            )
+
+    lines += [
         "",
         "## Gemini nodes ranking",
         "",
@@ -2165,15 +2690,20 @@ def write_report(
         "",
         "## Per-subscription statistics",
         "",
-        "| Subscription | Fetched | Unique | Alive | Gemini |",
-        "|---|---:|---:|---:|---:|",
+        "| Subscription | Fetched | Unique | Alive | Gemini | Final | Rate | Status |",
+        "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
 
     for st in sub_stats:
+        uniq = int(st.get("unique", 0))
+        final_cnt = int(st.get("final", 0))
+        rate = (final_cnt / uniq * 100.0) if uniq > 0 else 0.0
+        status_str = str(st.get("status", "OK")).replace("|", "/")
         lines.append(
             f"| {sub_short_name(st['url'])} | "
-            f"{st['fetched']} | {st['unique']} | "
-            f"{st['alive']} | {st['gemini']} |"
+            f"{st['fetched']} | {uniq} | "
+            f"{st['alive']} | {st['gemini']} | "
+            f"{final_cnt} | {rate:.1f}% | {status_str} |"
         )
 
     lines += [
@@ -2204,7 +2734,7 @@ def main():
     started_mono = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Github-Gemini Subscription Builder v2.1"
+        description="Github-Gemini Subscription Builder v2.2"
     )
     parser.add_argument("--settings", default="settings.json")
     parser.add_argument("--configs-file")
@@ -2222,19 +2752,22 @@ def main():
     deadline = started_mono + cfg["runtime_budget_min"] * 60.0
 
     print("=" * 75)
-    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.1")
+    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.2")
     print("=" * 75)
     print(
         f"Workers={cfg['workers']} | "
         f"Samples={cfg['latency_samples']} | "
         f"MinSuccess={cfg['latency_min_success']} | "
         f"MaxMedian={cfg['max_latency_ms']}ms | "
-        f"MaxP95={cfg['latency_max_p95_ms']}ms"
+        f"MaxP95={cfg['latency_max_p95_ms']}ms | "
+        f"MaxJitter={cfg['max_jitter_ms']}ms"
     )
     print(
-        f"Runtime budget={cfg['runtime_budget_min']} minutes | "
+        f"Runtime budget={cfg['runtime_budget_min']} min | "
         f"RequireFP={cfg['require_fingerprint']} | "
-        f"IncludeAliveNoGemini={cfg['include_alive_no_gemini']}"
+        f"MinScore={cfg['min_quality_score']} | "
+        f"DedupIP={cfg['dedup_egress_ip']} | "
+        f"AllowInsecureTLS={cfg['allow_insecure_tls']}"
     )
 
     # --------------------------------------------------------
@@ -2353,10 +2886,13 @@ def main():
         )
 
     # --------------------------------------------------------
-    # 4. Categorize & independently rank groups
+    # 4. Categorize, rank, trim weak tail & deduplicate egress IP
     # --------------------------------------------------------
 
     gemini_ok, iran_ok, alive_only = categorize_and_rank_results(results, cfg)
+    gemini_ok, iran_ok, alive_only, refine_stats = refine_ranked_groups(
+        gemini_ok, iran_ok, alive_only, cfg
+    )
 
     # --------------------------------------------------------
     # 5. GreyNoise (applied to Gemini, Iran, and eligible alive-only)
@@ -2397,6 +2933,16 @@ def main():
         if result.get("gemini"):
             st["gemini"] += 1
 
+    final_nodes = (
+        list(gemini_ok)
+        + list(iran_ok)
+        + (list(alive_only) if cfg["include_alive_no_gemini"] else [])
+    )
+    for node in final_nodes:
+        st = by_sub.get(node.get("sub"))
+        if st:
+            st["final"] += 1
+
     summary = build_summary(
         results=results,
         gn_excluded=gn_excluded,
@@ -2407,6 +2953,7 @@ def main():
         cfg=cfg,
         sched_stats=sched_stats,
         started_mono=started_mono,
+        refine_stats=refine_stats,
     )
 
     # --------------------------------------------------------
@@ -2423,10 +2970,19 @@ def main():
     print(f"Iran alive: {summary['iran_alive']}")
     print(f"Gemini pass: {summary['raw_gemini']}")
     print(f"Quality fail: {summary['quality_rejects']}")
+    print(f"Low score reject: {summary['low_score_rejects']}")
+    print(f"Egress IP dedup: {summary['egress_ip_dedup']}")
     print(f"GreyNoise reject: {summary['gn_excluded']}")
     print(
         f"Timeouts: {summary['timeouts']} "
-        f"(in-flight at deadline: {summary['in_flight_timeout']})"
+        f"(ping={summary['ping_timeouts']}, "
+        f"xray_port={summary['xray_port_timeouts']}, "
+        f"gemini={summary['gemini_timeouts']}, "
+        f"in-flight={summary['in_flight_timeout']})"
+    )
+    print(
+        f"Xray config errors: {summary['xray_config_errors']} | "
+        f"Ping conn errors: {summary['ping_conn_errors']}"
     )
     print(
         f"Cancelled: {summary['cancelled']} "
@@ -2488,7 +3044,9 @@ def main():
             f"fetched={st['fetched']:>5} "
             f"uniq={st['unique']:>5} "
             f"alive={st['alive']:>4} "
-            f"gemini={st['gemini']:>4}"
+            f"gem={st['gemini']:>4} "
+            f"fin={st['final']:>4} "
+            f"[{st['status']}]"
         )
 
     # --------------------------------------------------------
