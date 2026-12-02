@@ -1,20 +1,29 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
 Github-Gemini Subscription Builder
-Cross-platform (Linux/GitHub Actions + Windows local) proxy tester:
-download subs -> dedup -> parallel xray test (latency + country + deep Gemini check)
--> rename with flags -> write base64 subscription.
+Version: 2.0 - Stability & Quality Engine
 
-Stdlib only. Works with any Xray-core binary passed via --xray (or found in
-standard locations on Windows).
+Pipeline:
+Download -> Parse -> Deduplicate -> Xray readiness
+-> Multi-sample latency -> Stability analysis
+-> Gemini deep check with retry -> Quality battery
+-> GreyNoise -> Quality ranking -> Subscription output
+
+Python stdlib only.
 """
 
 import argparse
 import base64
+import concurrent.futures
 import json
+import math
 import os
 import re
+import shutil
+import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -24,13 +33,27 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# ---------------------------------------------------------------- constants
+# ============================================================
+# CONSTANTS
+# ============================================================
 
 SCHEMES = ("vless://", "vmess://", "trojan://")
+
 CURL = "curl.exe" if os.name == "nt" else "curl"
-FLAG_GEMINI = "\u264a"                      # ♊
-FLAG_BELIZE = "\U0001f1e7\U0001f1ff"        # 🇧🇿 — makes US sort to top in clients
-FLAG_WORLD = "\U0001f310"                   # 🌐
+
+FLAG_GEMINI = "\u264a"
+FLAG_BELIZE = "\U0001f1e7\U0001f1ff"
+FLAG_WORLD = "\U0001f310"
+
+DEFAULT_ALLOWED = {
+    "US", "CA", "DE", "FR", "NL", "GB", "CH", "NO",
+    "TR", "AE", "SG", "AU", "NZ", "FI", "SE", "IE", "BE"
+}
+
+UNSUPPORTED_GEMINI_COUNTRIES = {
+    "RU", "IR", "CN", "KP", "CU", "SY", "BY"
+}
+
 BLOCKED_PATTERNS = (
     "not supported in your country",
     "isn't supported in your country",
@@ -47,15 +70,31 @@ BLOCKED_PATTERNS = (
     "not available in your region",
     "isn't available in your region",
 )
-UNSUPPORTED_GEMINI_COUNTRIES = frozenset({
-    "RU", "IR", "CN", "KP", "CU", "SY", "BY",
-})
+
+TRANSIENT_HTTP_CODES = {"429", "500", "502", "503", "504"}
+
 MIN_GEMINI_HTML_LEN = 2500
+
 XRAY_CANDIDATES_WIN = [
     r"C:\Program Files\FlyFrogLLC\Happ\core\xray.exe",
     r"C:\v2rayN\bin\Xray\xray.exe",
     r"C:\v2rayN\xray\xray.exe",
 ]
+
+# ============================================================
+# GLOBAL SETTINGS
+# ============================================================
+
+_print_lock = threading.Lock()
+_tls = threading.local()
+_idx_lock = threading.Lock()
+_next_idx = [0]
+
+
+def tprint(message):
+    with _print_lock:
+        print(message, flush=True)
+
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -63,122 +102,245 @@ try:
 except Exception:
     pass
 
-_print_lock = threading.Lock()
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+def load_settings(path):
+    if not os.path.isfile(path):
+        return {}
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
-def tprint(msg):
-    with _print_lock:
-        print(msg, flush=True)
+def get_settings(settings, args):
+    return {
+        "workers": args.workers or int(settings.get("workers", 16)),
+        "max_latency_ms": int(settings.get("max_latency_ms", 5000)),
+        "gemini_timeout_s": int(settings.get("gemini_timeout_s", 6)),
+        "base_port": int(settings.get("base_port", 28100)),
+        "max_configs": args.max_configs or int(settings.get("max_configs", 20000)),
+        "runtime_budget_min": float(settings.get("runtime_budget_min", 90)),
+        "include_alive_no_gemini": bool(
+            settings.get("include_alive_no_gemini", True)
+        ),
+        "require_fingerprint": bool(
+            settings.get("require_fingerprint", False)
+        ),
+        "greynoise_filter": bool(settings.get("greynoise_filter", True)),
+        "greynoise_block_classifications": set(
+            x.lower() for x in settings.get(
+                "greynoise_block_classifications",
+                ["suspicious", "malicious"]
+            )
+        ),
+
+        # Multi-sample latency
+        "ping_samples": int(settings.get("ping_samples", 5)),
+        "ping_min_success": int(settings.get("ping_min_success", 3)),
+        "ping_interval_s": float(settings.get("ping_interval_s", 0.25)),
+        "ping_sample_timeout_s": float(
+            settings.get("ping_sample_timeout_s", 5)
+        ),
+        "ping_p95_max_ms": float(settings.get("ping_p95_max_ms", 8000)),
+
+        # Gemini retry
+        "gemini_retry": int(settings.get("gemini_retry", 1)),
+        "gemini_retry_delay_s": float(
+            settings.get("gemini_retry_delay_s", 1)
+        ),
+
+        # Quality battery
+        "quality": {
+            "enabled": bool(settings.get("quality_test", True)),
+            "ka_requests": int(settings.get("ka_requests", 6)),
+            "ka_req_timeout": int(settings.get("ka_req_timeout", 2)),
+            "ka_spread": float(settings.get("ka_spread", 8)),
+            "dl_bytes": int(settings.get("dl_bytes", 2500000)),
+            "dl_min_bps": int(settings.get("dl_min_bps", 30000)),
+            "dl_stall": int(settings.get("dl_stall_secs", 3)),
+            "dl_max": int(settings.get("dl_max_secs", 12)),
+            "up_bytes": int(settings.get("up_bytes", 524288)),
+            "up_max": int(settings.get("up_max_secs", 10)),
+        }
+    }
 
 
-# ---------------------------------------------------------------- helpers
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
 
-def b64_decode(s):
-    s = s.strip().rstrip("=")
-    s += "=" * ((4 - len(s) % 4) % 4)
-    return base64.b64decode(s).decode("utf-8", "ignore")
+def b64_decode(value):
+    value = value.strip().rstrip("=")
+    value += "=" * ((4 - len(value) % 4) % 4)
+    return base64.b64decode(value).decode("utf-8", "ignore")
 
 
-def flag_of(loc):
-    u = (loc or "").upper()
-    if len(u) == 2 and u.isalpha() and u.isascii():
-        return chr(0x1F1E6 + ord(u[0]) - 65) + chr(0x1F1E6 + ord(u[1]) - 65)
+def flag_of(country):
+    country = (country or "").upper()
+
+    if len(country) == 2 and country.isalpha() and country.isascii():
+        return (
+            chr(0x1F1E6 + ord(country[0]) - 65) +
+            chr(0x1F1E6 + ord(country[1]) - 65)
+        )
+
     return FLAG_WORLD
 
 
-def split_host_port(s):
-    """host:port with IPv6 ([::1]:443) support."""
-    s = s.strip()
-    if s.startswith("["):
-        host, _, rest = s[1:].partition("]")
+def split_host_port(value):
+    value = value.strip()
+
+    if value.startswith("["):
+        host, _, rest = value[1:].partition("]")
         return host, int(rest.lstrip(":"))
-    host, _, port = s.rpartition(":")
+
+    host, _, port = value.rpartition(":")
     return host, int(port)
 
 
 def parse_params(query):
-    return {k.lower(): urllib.parse.unquote(v) for k, _, v in
-            (kv.partition("=") for kv in query.split("&")) if k}
+    return {
+        k.lower(): urllib.parse.unquote(v)
+        for k, _, v in (
+            part.partition("=") for part in query.split("&")
+        )
+        if k
+    }
 
 
-def find_xray(explicit):
+def find_xray(explicit=None):
     if explicit:
-        if os.path.isfile(explicit):
-            return explicit
-        return None
-    for p in XRAY_CANDIDATES_WIN:
-        if os.path.isfile(p):
-            return p
-    for p in ("./bin/xray", "./bin/xray.exe", "./xray", "./xray.exe"):
-        if os.path.isfile(p):
-            return os.path.abspath(p)
-    path = os.environ.get("PATH", "")
-    for d in path.split(os.pathsep):
-        c = os.path.join(d, "xray.exe" if os.name == "nt" else "xray")
-        if os.path.isfile(c):
-            return c
-    return None
+        return explicit if os.path.isfile(explicit) else None
+
+    for path in XRAY_CANDIDATES_WIN:
+        if os.path.isfile(path):
+            return path
+
+    for path in (
+        "./bin/xray", "./bin/xray.exe",
+        "./xray", "./xray.exe"
+    ):
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+
+    binary = "xray.exe" if os.name == "nt" else "xray"
+    return shutil.which(binary)
 
 
-# ---------------------------------------------------------------- link -> xray outbound
+def worker_index():
+    idx = getattr(_tls, "idx", None)
+
+    if idx is None:
+        with _idx_lock:
+            idx = _next_idx[0]
+            _next_idx[0] += 1
+
+        _tls.idx = idx
+
+    return idx
+
+
+# ============================================================
+# LINK PARSERS
+# ============================================================
 
 def parse_vless(link):
-    raw = link[8:]
-    if "#" in raw:
-        raw = raw.split("#", 1)[0]
+    raw = link[8:].split("#", 1)[0]
+
     if "@" not in raw:
         return None
-    uuid_part, rest = raw.rsplit("@", 1)
+
+    uuid, rest = raw.rsplit("@", 1)
     hp, _, query = rest.partition("?")
+
     addr, port = split_host_port(hp)
     p = parse_params(query)
+
     net = p.get("type", "tcp")
     if net in ("h2", "http"):
         net = "http"
+
     sec = p.get("security", "none")
     sni = p.get("sni") or addr
     fp = p.get("fp", "")
     path = p.get("path", "/")
-    pbk, sid = p.get("pbk", ""), p.get("sid", "")
 
-    user = {"id": uuid_part, "encryption": "none"}
+    user = {"id": uuid, "encryption": "none"}
+
     if p.get("flow"):
         user["flow"] = p["flow"]
 
     outbound = {
         "tag": "proxy",
         "protocol": "vless",
-        "settings": {"vnext": [{"address": addr, "port": port, "users": [user]}]},
-        "streamSettings": {"network": net, "security": sec},
+        "settings": {
+            "vnext": [{
+                "address": addr,
+                "port": port,
+                "users": [user]
+            }]
+        },
+        "streamSettings": {
+            "network": net,
+            "security": sec
+        }
     }
+
     ss = outbound["streamSettings"]
+
     if sec == "reality":
-        ss["realitySettings"] = {"show": False, "fingerprint": fp or "chrome",
-                                 "serverName": sni, "publicKey": pbk,
-                                 "shortId": sid or ""}
+        ss["realitySettings"] = {
+            "show": False,
+            "fingerprint": fp or "chrome",
+            "serverName": sni,
+            "publicKey": p.get("pbk", ""),
+            "shortId": p.get("sid", "")
+        }
+
     elif sec == "tls":
-        tls = {"serverName": sni, "allowInsecure": True}
-        if fp:  # faithful to the link: no fp -> raw TLS, as a client would do
+        tls = {
+            "serverName": sni,
+            "allowInsecure": True
+        }
+
+        if fp:
             tls["fingerprint"] = fp
+
         ss["tlsSettings"] = tls
+
     if net == "ws":
         ws = {"path": path, "headers": {}}
+
         if p.get("host"):
             ws["headers"]["Host"] = p["host"]
+
         ss["wsSettings"] = ws
+
     elif net == "grpc":
-        ss["grpcSettings"] = {"serviceName": p.get("servicename", path).lstrip("/"),
-                              "multiMode": False}
+        ss["grpcSettings"] = {
+            "serviceName": p.get("servicename", path).lstrip("/"),
+            "multiMode": False
+        }
+
     elif net == "httpupgrade":
         hu = {"path": path}
+
         if p.get("host"):
             hu["host"] = p["host"]
+
         ss["httpupgradeSettings"] = hu
+
     elif net == "http":
         hs = {"path": path}
+
         if p.get("host"):
             hs["host"] = [p["host"]]
+
         ss["httpSettings"] = hs
+
     return outbound
 
 
@@ -187,1113 +349,1909 @@ def parse_vmess(link):
         obj = json.loads(b64_decode(link[8:]))
     except Exception:
         return None
+
     addr = obj.get("add", "")
+
     if not addr:
         return None
+
     port = int(obj.get("port", 443))
     net = obj.get("net") or "tcp"
+
     if net in ("h2", "http"):
         net = "http"
+
     sec = obj.get("tls") or "none"
 
     outbound = {
         "tag": "proxy",
         "protocol": "vmess",
-        "settings": {"vnext": [{"address": addr, "port": port, "users": [{
-            "id": obj.get("id", ""), "alterId": int(obj.get("aid") or 0),
-            "security": "auto"}]}]},
-        "streamSettings": {"network": net, "security": sec},
+        "settings": {
+            "vnext": [{
+                "address": addr,
+                "port": port,
+                "users": [{
+                    "id": obj.get("id", ""),
+                    "alterId": int(obj.get("aid") or 0),
+                    "security": "auto"
+                }]
+            }]
+        },
+        "streamSettings": {
+            "network": net,
+            "security": sec
+        }
     }
+
     ss = outbound["streamSettings"]
+
     if sec == "tls":
-        tls_set = {"serverName": obj.get("sni") or obj.get("host") or addr,
-                   "allowInsecure": True}
+        tls = {
+            "serverName": obj.get("sni") or obj.get("host") or addr,
+            "allowInsecure": True
+        }
+
         if obj.get("fp"):
-            tls_set["fingerprint"] = obj["fp"]
-        ss["tlsSettings"] = tls_set
+            tls["fingerprint"] = obj["fp"]
+
+        ss["tlsSettings"] = tls
+
     if net == "ws":
         ws = {"path": obj.get("path") or "/", "headers": {}}
+
         if obj.get("host"):
             ws["headers"]["Host"] = obj["host"]
+
         ss["wsSettings"] = ws
+
     elif net == "grpc":
-        ss["grpcSettings"] = {"serviceName": (obj.get("path") or "").lstrip("/"),
-                              "multiMode": False}
+        ss["grpcSettings"] = {
+            "serviceName": (obj.get("path") or "").lstrip("/"),
+            "multiMode": False
+        }
+
     elif net == "http":
         hs = {"path": obj.get("path") or "/"}
+
         if obj.get("host"):
             hs["host"] = [obj["host"]]
+
         ss["httpSettings"] = hs
+
     return outbound
 
 
 def parse_trojan(link):
-    raw = link[9:]
-    if "#" in raw:
-        raw = raw.split("#", 1)[0]
+    raw = link[9:].split("#", 1)[0]
+
+    if "@" not in raw:
+        return None
+
     password, rest = raw.rsplit("@", 1)
     hp, _, query = rest.partition("?")
+
     addr, port = split_host_port(hp)
     p = parse_params(query)
-    sni = p.get("sni") or addr
+
     net = p.get("type", "tcp")
+
     if net in ("h2", "http"):
         net = "http"
+
+    tls = {
+        "serverName": p.get("sni") or addr,
+        "allowInsecure": True
+    }
+
+    if p.get("fp"):
+        tls["fingerprint"] = p["fp"]
 
     outbound = {
         "tag": "proxy",
         "protocol": "trojan",
-        "settings": {"servers": [{"address": addr, "port": port,
-                                  "password": urllib.parse.unquote(password)}]},
-        "streamSettings": {"network": net, "security": "tls",
-                           "tlsSettings": {"serverName": sni,
-                                           "allowInsecure": True}},
+        "settings": {
+            "servers": [{
+                "address": addr,
+                "port": port,
+                "password": urllib.parse.unquote(password)
+            }]
+        },
+        "streamSettings": {
+            "network": net,
+            "security": "tls",
+            "tlsSettings": tls
+        }
     }
-    if p.get("fp"):
-        outbound["streamSettings"]["tlsSettings"]["fingerprint"] = p["fp"]
+
     if net == "ws":
         ws = {"path": p.get("path", "/"), "headers": {}}
+
         if p.get("host"):
             ws["headers"]["Host"] = p["host"]
+
         outbound["streamSettings"]["wsSettings"] = ws
+
     elif net == "http":
         hs = {"path": p.get("path", "/")}
+
         if p.get("host"):
             hs["host"] = [p["host"]]
+
         outbound["streamSettings"]["httpSettings"] = hs
+
     return outbound
 
 
-PARSERS = {"vless://": parse_vless, "vmess://": parse_vmess,
-           "trojan://": parse_trojan}
+PARSERS = {
+    "vless://": parse_vless,
+    "vmess://": parse_vmess,
+    "trojan://": parse_trojan
+}
 
 
 def link_outbound(link):
-    for scheme, fn in PARSERS.items():
+    for scheme, parser in PARSERS.items():
         if link.startswith(scheme):
             try:
-                return fn(link)
+                return parser(link)
             except Exception:
                 return None
+
     return None
 
 
-# ---------------------------------------------------------------- remark / renaming
+# ============================================================
+# REMARKS AND DEDUPLICATION
+# ============================================================
 
 def link_remark(link, fallback):
     if "#" in link:
-        frag = link.split("#", 1)[1]
-        if frag.strip():
-            return urllib.parse.unquote(frag).strip()
+        name = urllib.parse.unquote(link.split("#", 1)[1]).strip()
+        if name:
+            return name
+
     if link.startswith("vmess://"):
         try:
-            return (json.loads(b64_decode(link[8:])).get("ps") or "").strip()
+            return (
+                json.loads(b64_decode(link[8:])).get("ps") or ""
+            ).strip()
         except Exception:
             pass
+
     return fallback
 
 
 def strip_old_prefix(name):
-    # remove previously-added "XX flag ♊Gemini-" style prefixes
-    return re.sub(r"^[A-Z]{2}\S{0,6}-\s*", "", name).strip() or "node"
+    return re.sub(
+        r"^[A-Z]{2}\S{0,6}-\s*", "", name
+    ).strip() or "node"
 
 
-def build_prefix(loc, gemini_ok):
-    f = flag_of(loc)
+def build_prefix(country, gemini_ok):
+    country = (country or "ZZ").upper()
+    flag = flag_of(country)
+
     if gemini_ok:
-        if loc.upper() == "US":
-            return f"{FLAG_BELIZE}US{f}{FLAG_GEMINI}Gemini-"
-        return f"{loc.upper()}{f}{FLAG_GEMINI}Gemini-"
-    return f"{loc.upper()}{f}-"
+        if country == "US":
+            return f"{FLAG_BELIZE}US{flag}{FLAG_GEMINI}Gemini-"
+
+        return f"{country}{flag}{FLAG_GEMINI}Gemini-"
+
+    return f"{country}{flag}-"
 
 
 def rename_link(raw, new_name):
     if raw.startswith("vmess://"):
         try:
-            obj = json.loads(b64_decode(raw[8:]))
+            obj = json.loads(b64_decode(raw[8:].split("#", 1)[0]))
             obj["ps"] = new_name
-            payload = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
-            return "vmess://" + base64.b64encode(payload.encode("utf-8")).decode()
+
+            payload = json.dumps(
+                obj, separators=(",", ":"), ensure_ascii=False
+            )
+
+            return "vmess://" + base64.b64encode(
+                payload.encode("utf-8")
+            ).decode()
+
         except Exception:
             return raw
+
     clean = raw.split("#", 1)[0]
-    return f"{clean}#{urllib.parse.quote(new_name, safe='')}"
+
+    return clean + "#" + urllib.parse.quote(new_name, safe="")
 
 
 def dedup_signature(link):
-    """Same node seen in different subs -> same signature (fragment stripped).
-
-    For vmess and reality we include the fp field so that configs with different
-    fingerprints pass through pass-1 as distinct items and reach the fp-priority
-    dedup (pass-2) where chrome > firefox > safari is enforced.
-    Pass-2 uses base_signature (which omits fp) to pick the winner.
-    """
     body = link.split("#", 1)[0].strip()
+
     if link.startswith("vmess://"):
         try:
-            o = json.loads(b64_decode(body[8:]))
-            if o.get("add") and o.get("port") and o.get("id"):
-                fp_val = (o.get("fp") or "").lower()
-                return f"vmess://{o['add']}:{o['port']}:{o['id']}:fp={fp_val}"
+            obj = json.loads(b64_decode(body[8:]))
+
+            return (
+                f"vmess://{obj.get('add')}:{obj.get('port')}:"
+                f"{obj.get('id')}"
+            )
         except Exception:
-            pass
-        return body
-
-    if "?" in body:
-        path, _, qs = body.partition("?")
-        p = parse_params(qs)
-        if p.get("security") == "reality" and p.get("pbk"):
-            scheme, _, host_port = path.partition("://")
-            uuid_part = ""
-            hp = host_port
-            if "@" in host_port:
-                uuid_part, _, hp = host_port.rpartition("@")
-            try:
-                _, port = split_host_port(hp)
-            except Exception:
-                port = 0
-            pbk = p.get("pbk", "")
-            sid = p.get("sid", "")
-            sni = p.get("sni", "")
-            flow = p.get("flow", "")
-            net = p.get("type", "tcp")
-            fp = (p.get("fp") or "chrome").lower()
-            return f"reality://{uuid_part}@{port}?pbk={pbk}&sid={sid}&sni={sni}&flow={flow}&net={net}&fp={fp}"
-
-        clean_qs = "&".join(f"{k}={v}" for k, v in sorted(p.items()))
-        return f"{path}?{clean_qs}" if clean_qs else path
+            return body
 
     return body
 
 
 def link_has_fp(link):
-    """True if the link simulates a browser TLS fingerprint (uTLS). Reality
-    always counts: it is uTLS by design and clients inject a default fp."""
     if link.startswith("vmess://"):
         try:
-            o = json.loads(b64_decode(link[8:].split("#", 1)[0]))
+            obj = json.loads(b64_decode(link[8:].split("#", 1)[0]))
+            return obj.get("tls") == "reality" or bool(obj.get("fp"))
         except Exception:
             return False
-        return o.get("tls") == "reality" or bool(o.get("fp"))
-    q = link.split("?", 1)[1] if "?" in link else ""
-    q = q.split("#", 1)[0]
-    p = parse_params(q)
-    if p.get("security") == "reality":
-        return True
-    return bool(p.get("fp"))
+
+    query = link.split("?", 1)[1] if "?" in link else ""
+    p = parse_params(query.split("#", 1)[0])
+
+    return p.get("security") == "reality" or bool(p.get("fp"))
 
 
-# Fingerprint priority: lower number = higher priority (chrome wins)
 _FP_PRIORITY = {
-    "chrome": 0, "firefox": 1, "safari": 2, "ios": 3,
-    "android": 4, "edge": 5, "360": 6, "qq": 7,
-    "random": 8, "randomized": 9
+    "chrome": 0,
+    "firefox": 1,
+    "safari": 2,
+    "ios": 3,
+    "android": 4,
+    "edge": 5,
+    "360": 6,
+    "qq": 7,
+    "random": 8,
+    "randomized": 9
 }
-_FP_PRIORITY_DEFAULT = 10
-_FP_NO_FP_PRIORITY = 100
 
 
 def fp_priority(link):
-    """Lower tuple value = higher priority in fingerprint dedup.
-    Tuple structure: (fp_rank, reality_flag)
-    - fp_rank: chrome (0) > firefox (1) > safari (2) > ... > unknown (10) > no_fp (100)
-    - reality_flag: 0 for Reality, 1 for non-Reality (Reality wins if fp_rank is equal).
-    This guarantees:
-      1. chrome always beats firefox and safari (across reality and TLS alike).
-      2. If both have the same fp, Reality beats TLS.
-      3. If neither has chrome, firefox beats safari.
-    """
     if link.startswith("vmess://"):
         try:
-            o = json.loads(b64_decode(link[8:].split("#", 1)[0]))
+            obj = json.loads(b64_decode(link[8:].split("#", 1)[0]))
         except Exception:
-            return (_FP_NO_FP_PRIORITY, 1)
-        is_real = 0 if o.get("tls") == "reality" else 1
-        fp_val = (o.get("fp") or ("chrome" if is_real == 0 else "")).lower()
-        if not fp_val:
-            return (_FP_NO_FP_PRIORITY, is_real)
-        return (_FP_PRIORITY.get(fp_val, _FP_PRIORITY_DEFAULT), is_real)
+            return 100
 
-    q = link.split("?", 1)[1] if "?" in link else ""
-    q = q.split("#", 1)[0]
-    p = parse_params(q)
-    is_real = 0 if p.get("security") == "reality" else 1
-    raw_fp = p.get("fp")
-    if not raw_fp:
-        if is_real == 0:
-            return (_FP_PRIORITY["chrome"], 0)
-        return (_FP_NO_FP_PRIORITY, 1)
-    return (_FP_PRIORITY.get(raw_fp.lower(), _FP_PRIORITY_DEFAULT), is_real)
+        real = obj.get("tls") == "reality"
+        fp = (obj.get("fp") or ("chrome" if real else "")).lower()
+
+        return _FP_PRIORITY.get(fp, 10) if fp else 100
+
+    p = parse_params(
+        link.split("?", 1)[1].split("#", 1)[0]
+        if "?" in link else ""
+    )
+
+    real = p.get("security") == "reality"
+    fp = (p.get("fp") or ("chrome" if real else "")).lower()
+
+    return _FP_PRIORITY.get(fp, 10) if fp else 100
 
 
 def base_signature(link):
-    """Signature that identifies the underlying server node, ignoring:
-    - the fingerprint parameter (fp=)
-    - remark/fragment (#...)
-    - query parameter ordering differences
-    - IP vs domain differences for Reality servers (same uuid + port + pbk = same server).
-    """
-    if link.startswith("vmess://"):
-        body = link.split("#", 1)[0]
-        try:
-            o = json.loads(b64_decode(body[8:]))
-            if o.get("add") and o.get("port") and o.get("id"):
-                return f"vmess://{o['add']}:{o['port']}:{o['id']}"
-        except Exception:
-            pass
-        return body
-
     body = link.split("#", 1)[0].strip()
-    if "?" in body:
-        path, _, qs = body.partition("?")
-        p = parse_params(qs)
 
-        # Reality server equivalence:
-        # If security is reality and pbk is present, uuid + port + pbk uniquely identifies the server
-        # (regardless of whether host is an IP or a domain).
+    if link.startswith("vmess://"):
+        try:
+            obj = json.loads(b64_decode(body[8:]))
+
+            return (
+                f"vmess://{obj.get('add')}:{obj.get('port')}:"
+                f"{obj.get('id')}"
+            )
+        except Exception:
+            return body
+
+    if "?" in body:
+        path, _, query = body.partition("?")
+        p = parse_params(query)
+
         if p.get("security") == "reality" and p.get("pbk"):
-            scheme, _, host_port = path.partition("://")
-            uuid_part = ""
-            hp = host_port
-            if "@" in host_port:
-                uuid_part, _, hp = host_port.rpartition("@")
+            _, _, hp = path.partition("://")
+
+            uuid = ""
+            if "@" in hp:
+                uuid, _, hp = hp.rpartition("@")
+
             try:
                 _, port = split_host_port(hp)
             except Exception:
                 port = 0
-            pbk = p.get("pbk", "")
-            sid = p.get("sid", "")
-            sni = p.get("sni", "")
-            flow = p.get("flow", "")
-            net = p.get("type", "tcp")
-            return f"reality://{uuid_part}@{port}?pbk={pbk}&sid={sid}&sni={sni}&flow={flow}&net={net}"
 
-        # Standard VLESS / Trojan: normalize query parameters (sorted, fp stripped)
-        clean_qs = "&".join(f"{k}={v}" for k, v in sorted(p.items()) if k != "fp")
-        return f"{path}?{clean_qs}" if clean_qs else path
+            return (
+                f"reality://{uuid}@{port}?"
+                f"pbk={p.get('pbk')}&sid={p.get('sid', '')}"
+                f"&sni={p.get('sni', '')}&flow={p.get('flow', '')}"
+                f"&net={p.get('type', 'tcp')}"
+            )
+
+        clean = "&".join(
+            f"{k}={v}" for k, v in sorted(p.items()) if k != "fp"
+        )
+
+        return f"{path}?{clean}" if clean else path
 
     return body
 
 
 def deduplicate_by_fp_priority(items):
-    """Given a list of item dicts (each with a 'raw' link), keep only one
-    per base_signature, preferring chrome > firefox > safari > others.
-    Items that are NOT fingerprint-bearing (no fp, not reality) are treated
-    as lowest priority within their group.
-    Insertion order of the *winning* item is preserved."""
-    best = {}          # base_sig -> item with lowest fp_priority value
-    order = []         # preserve first-seen order of base_sigs
+    best = {}
+    order = []
+
     for item in items:
         sig = base_signature(item["raw"])
         pri = fp_priority(item["raw"])
+
         if sig not in best:
             best[sig] = (pri, item)
             order.append(sig)
-        else:
-            cur_pri, _ = best[sig]
-            if pri < cur_pri:
-                best[sig] = (pri, item)
+
+        elif pri < best[sig][0]:
+            best[sig] = (pri, item)
+
     return [best[sig][1] for sig in order]
 
 
-# ---------------------------------------------------------------- subscription download
+# ============================================================
+# SUBSCRIPTION DOWNLOAD
+# ============================================================
 
 def fetch_url(url, timeout=25):
-    req = urllib.request.Request(url, headers={"User-Agent": "v2rayN/6.23"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", "ignore")
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "v2rayN/6.23"}
+    )
+
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return response.read().decode("utf-8", "ignore")
 
 
 def content_to_links(content):
     if not re.search(r"(vless|vmess|trojan)://", content):
         try:
-            dec = b64_decode("".join(content.split()))
-            if re.search(r"(vless|vmess|trojan)://", dec):
-                content = dec
+            decoded = b64_decode("".join(content.split()))
+
+            if re.search(r"(vless|vmess|trojan)://", decoded):
+                content = decoded
         except Exception:
             pass
-    return [l.strip() for l in re.split(r"\r?\n", content)
-            if l.strip().startswith(SCHEMES)]
+
+    return [
+        line.strip()
+        for line in re.split(r"\r?\n", content)
+        if line.strip().startswith(SCHEMES)
+    ]
 
 
-def download_subs(urls, require_fp=False):
-    """Returns (items[{raw, sub}], stats[{url, fetched, unique, ping, gemini}])."""
-    from concurrent.futures import ThreadPoolExecutor
+def collect_items(urls, require_fp=False):
+    contents = {}
 
     def grab(url):
-        last_err = None
-        for attempt in (1, 2):
+        error = None
+
+        for attempt in range(2):
             try:
                 return url, fetch_url(url), None
-            except Exception as e:
-                last_err = e
+            except Exception as exc:
+                error = exc
                 time.sleep(1)
-        return url, None, last_err
 
-    contents = {}
+        return url, None, error
+
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(grab, u) for u in urls]
-        for fut in as_completed(futs):
-            url, text, err = fut.result()
-            if err is None:
-                contents[url] = text
-            else:
-                tprint(f"    [!] download failed: {url} ({err})")
+        futures = [pool.submit(grab, url) for url in urls]
 
-    seen, items, order = {}, [], []
+        for future in as_completed(futures):
+            url, content, error = future.result()
+
+            if error is None:
+                contents[url] = content
+            else:
+                tprint(f"[!] Download failed: {url} ({error})")
+
+    seen = set()
+    items = []
+    stats = []
+
     for url in urls:
         if url not in contents:
             continue
+
         links = content_to_links(contents[url])
-        st = {"url": url, "fetched": len(links), "unique": 0,
-              "alive": 0, "gemini": 0, "no_fp": 0}
-        order.append(st)
-        for i, raw in enumerate(links):
+
+        st = {
+            "url": url,
+            "fetched": len(links),
+            "unique": 0,
+            "alive": 0,
+            "gemini": 0,
+            "no_fp": 0
+        }
+
+        stats.append(st)
+
+        for raw in links:
             sig = dedup_signature(raw)
+
             if sig in seen:
                 continue
-            seen[sig] = True
+
+            seen.add(sig)
+
             if require_fp and not link_has_fp(raw):
                 st["no_fp"] += 1
                 continue
-            items.append({"raw": raw, "sub": url,
-                          "name": link_remark(raw, f"node_{len(items) + 1}")})
+
+            items.append({
+                "raw": raw,
+                "sub": url,
+                "name": link_remark(raw, f"node_{len(items)+1}")
+            })
+
             st["unique"] += 1
 
-    # Second-pass dedup: among configs that share the same server/port/uuid
-    # but differ only in their TLS fingerprint, keep the highest-priority fp
-    # (chrome > firefox > safari > others; Reality beats all).
     before = len(items)
     items = deduplicate_by_fp_priority(items)
-    removed = before - len(items)
-    if removed:
-        tprint(f"    [i] fp-priority dedup removed {removed} lower-priority "
-               f"fingerprint duplicates (kept chrome/firefox/safari over others)")
-    # Re-number names to stay sequential after dedup
-    for idx, it in enumerate(items):
-        if it["name"].startswith("node_"):
-            it["name"] = f"node_{idx + 1}"
-    return items, order
+
+    if before > len(items):
+        tprint(
+            f"[i] Fingerprint dedup removed {before-len(items)} configs"
+        )
+
+    return items, stats
 
 
 def load_local_configs(path, require_fp=False):
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
+
     links = content_to_links(content)
     label = f"local:{os.path.basename(path)}"
-    seen, items, no_fp = {}, [], 0
+
+    seen = set()
+    items = []
+    no_fp = 0
+
     for raw in links:
         sig = dedup_signature(raw)
+
         if sig in seen:
             continue
-        seen[sig] = True
+
+        seen.add(sig)
+
         if require_fp and not link_has_fp(raw):
             no_fp += 1
             continue
-        items.append({"raw": raw, "sub": label,
-                      "name": link_remark(raw, f"node_{len(items) + 1}")})
 
-    # Second-pass dedup: keep highest-priority fingerprint per base signature
-    before = len(items)
+        items.append({
+            "raw": raw,
+            "sub": label,
+            "name": link_remark(raw, f"node_{len(items)+1}")
+        })
+
     items = deduplicate_by_fp_priority(items)
-    removed = before - len(items)
-    if removed:
-        print(f"    [i] fp-priority dedup removed {removed} lower-priority "
-              f"fingerprint duplicates (kept chrome/firefox/safari over others)")
-    return items, [{"url": label, "fetched": len(links),
-                    "unique": len(items), "alive": 0, "gemini": 0,
-                    "no_fp": no_fp}]
+
+    return items, [{
+        "url": label,
+        "fetched": len(links),
+        "unique": len(items),
+        "alive": 0,
+        "gemini": 0,
+        "no_fp": no_fp
+    }]
 
 
-# ---------------------------------------------------------------- testing
+# ============================================================
+# PROCESS AND PORT READINESS
+# ============================================================
 
-_tls = threading.local()
-_idx_lock = threading.Lock()
-_next_idx = [0]
+def wait_for_port(port, timeout=4):
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(
+                ("127.0.0.1", port), timeout=0.3
+            ):
+                return True
+        except OSError:
+            time.sleep(0.1)
+
+    return False
 
 
-def worker_index():
-    """Stable unique index per thread -> unique SOCKS port & temp file."""
-    idx = getattr(_tls, "idx", None)
-    if idx is None:
-        with _idx_lock:
-            idx = _next_idx[0]
-            _next_idx[0] += 1
-        _tls.idx = idx
-    return idx
+def start_xray(xray_path, cfg_path, port):
+    proc = subprocess.Popen(
+        [xray_path, "run", "-c", cfg_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL
+    )
+
+    if not wait_for_port(port):
+        proc.kill()
+
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+        raise RuntimeError("XRAY_PORT_NOT_READY")
+
+    return proc
 
 
-def curl_text(args, timeout):
-    try:
-        out = subprocess.run([CURL] + args, capture_output=True,
-                             timeout=timeout + 4)
-        return out.stdout.decode("utf-8", "ignore")
-    except Exception:
-        return ""
-
+# ============================================================
+# CURL HELPERS
+# ============================================================
 
 def curl_run(args, timeout):
     try:
-        out = subprocess.run([CURL] + args, capture_output=True,
-                             timeout=timeout + 4)
-        return out.returncode, out.stdout.decode("utf-8", "ignore")
+        result = subprocess.run(
+            [CURL] + args,
+            capture_output=True,
+            timeout=timeout + 4
+        )
+
+        return (
+            result.returncode,
+            result.stdout.decode("utf-8", "ignore")
+        )
+
     except Exception:
         return 1, ""
 
 
+# ============================================================
+# MULTI-SAMPLE LATENCY ENGINE
+# ============================================================
+
+def percentile(values, percentile_value):
+    if not values:
+        return 0.0
+
+    ordered = sorted(values)
+
+    if len(ordered) == 1:
+        return float(ordered[0])
+
+    position = (len(ordered) - 1) * percentile_value / 100
+    lower = math.floor(position)
+    upper = math.ceil(position)
+
+    if lower == upper:
+        return float(ordered[lower])
+
+    fraction = position - lower
+
+    return (
+        ordered[lower] * (1 - fraction) +
+        ordered[upper] * fraction
+    )
+
+
+def measure_latency(port, cfg):
+    samples = []
+
+    count = cfg["ping_samples"]
+    minimum = cfg["ping_min_success"]
+
+    for index in range(count):
+        start = time.monotonic()
+
+        rc, output = curl_run([
+            "-s",
+            "-m", str(cfg["ping_sample_timeout_s"]),
+            "--socks5-hostname", f"127.0.0.1:{port}",
+            "-o", "NUL" if os.name == "nt" else "/dev/null",
+            "-w", "%{time_total}",
+            "https://www.cloudflare.com/cdn-cgi/trace"
+        ], cfg["ping_sample_timeout_s"])
+
+        if rc == 0:
+            try:
+                elapsed = float(output.strip()) * 1000
+
+                if elapsed > 0:
+                    samples.append(elapsed)
+
+            except ValueError:
+                pass
+
+        if index < count - 1:
+            time.sleep(cfg["ping_interval_s"])
+
+    success_rate = len(samples) / max(count, 1) * 100
+
+    if len(samples) < minimum:
+        return {
+            "samples": samples,
+            "success_rate": success_rate,
+            "median": 0,
+            "p95": 0,
+            "jitter": 0,
+            "passed": False
+        }
+
+    median = statistics.median(samples)
+    p95 = percentile(samples, 95)
+
+    # Mean absolute difference between consecutive samples.
+    if len(samples) >= 2:
+        jitter = statistics.mean(
+            abs(samples[i] - samples[i-1])
+            for i in range(1, len(samples))
+        )
+    else:
+        jitter = 0
+
+    passed = p95 <= cfg["ping_p95_max_ms"]
+
+    return {
+        "samples": samples,
+        "success_rate": success_rate,
+        "median": round(median, 2),
+        "p95": round(p95, 2),
+        "jitter": round(jitter, 2),
+        "passed": passed
+    }
+
+
+# ============================================================
+# QUALITY BATTERY
+# ============================================================
+
 def quality_battery(port, q, workdir):
-    """Stage-3 quality gate on one reused xray inbound:
-    1) keep-alive stability + jitter: N tiny transfers on ONE connection
-    2) download stall test: sustained throughput must never stall
-    3) upload test: POST random bytes (catches broken upload path / Telegram
-       stuck on 'Updating...').
-    Returns (passed, fail_reason)."""
-    socks = ["--socks5-hostname", f"127.0.0.1:{port}"]
+    socks = [
+        "--socks5-hostname",
+        f"127.0.0.1:{port}"
+    ]
+
     devnull = "NUL" if os.name == "nt" else "/dev/null"
 
-    # 1) keep-alive + jitter (curl reuses the connection across URLs)
+    # 1. Keep-alive
+
     n = q["ka_requests"]
-    url1 = "https://speed.cloudflare.com/__down?bytes=1"
-    ka_total = n * q["ka_req_timeout"] + 4
-    rc, out = curl_run(["-s", "-m", str(q["ka_req_timeout"]), *socks,
-                        "-o", devnull, "-w", "%{time_total}\n",
-                        *([url1] * n)], ka_total)
+
+    rc, output = curl_run([
+        "-s",
+        "-m", str(q["ka_req_timeout"]),
+        *socks,
+        "-o", devnull,
+        "-w", "%{time_total}\n",
+        *(
+            ["https://speed.cloudflare.com/__down?bytes=1"]
+            * n
+        )
+    ], n * q["ka_req_timeout"] + 4)
+
     try:
-        times = [float(x) for x in out.split() if x]
+        times = [float(x) for x in output.split()]
     except ValueError:
         times = []
+
     if rc != 0 or len(times) != n:
         return False, "ka"
+
     spread = max(times) / max(min(times), 0.001)
+
     if spread > q["ka_spread"]:
         return False, "jitter"
 
-    # 2) download stall test: full file within dl_max, never stalled
+    # 2. Download
+
     want = q["dl_bytes"]
-    rc, out = curl_run(["-s", "-m", str(q["dl_max"]), *socks,
-                        "-o", devnull, "-w", "%{size_download}",
-                        "--speed-limit", str(q["dl_min_bps"]),
-                        "--speed-time", str(q["dl_stall"]),
-                        f"https://speed.cloudflare.com/__down?bytes={want}"],
-                       q["dl_max"])
+
+    rc, output = curl_run([
+        "-s",
+        "-m", str(q["dl_max"]),
+        *socks,
+        "-o", devnull,
+        "-w", "%{size_download}",
+        "--speed-limit", str(q["dl_min_bps"]),
+        "--speed-time", str(q["dl_stall"]),
+        f"https://speed.cloudflare.com/__down?bytes={want}"
+    ], q["dl_max"])
+
     try:
-        got = int(out.strip() or 0)
+        received = int(output.strip() or 0)
     except ValueError:
-        got = 0
-    if rc != 0 or got < want * 0.98:
+        received = 0
+
+    if rc != 0 or received < want * 0.98:
         return False, "dl"
 
-    # 3) upload test
-    up_file = os.path.join(workdir, f"up_{port}.bin")
+    # 3. Upload
+
+    upload_file = os.path.join(workdir, f"up_{port}.bin")
+
     try:
-        if not os.path.isfile(up_file) or os.path.getsize(up_file) != q["up_bytes"]:
-            with open(up_file, "wb") as f:
+        if (
+            not os.path.isfile(upload_file) or
+            os.path.getsize(upload_file) != q["up_bytes"]
+        ):
+            with open(upload_file, "wb") as f:
                 f.write(os.urandom(q["up_bytes"]))
+
     except OSError:
         return False, "up"
-    rc, out = curl_run(["-s", "-m", str(q["up_max"]), *socks,
-                        "-o", devnull, "-w", "%{http_code}",
-                        "--data-binary", f"@{up_file}",
-                        "-H", "Content-Type: application/octet-stream",
-                        "https://speed.cloudflare.com/__up"], q["up_max"])
-    if rc != 0 or out.strip() != "200":
+
+    rc, output = curl_run([
+        "-s",
+        "-m", str(q["up_max"]),
+        *socks,
+        "-o", devnull,
+        "-w", "%{http_code}",
+        "--data-binary", f"@{upload_file}",
+        "-H", "Content-Type: application/octet-stream",
+        "https://speed.cloudflare.com/__up"
+    ], q["up_max"])
+
+    if rc != 0 or output.strip() != "200":
         return False, "up"
 
     return True, ""
 
 
-def test_config(xray_path, item, base_port, max_latency_ms, allowed,
-                gemini_timeout, workdir, qcfg):
-    idx = worker_index()
-    port = base_port + idx
-    cfg_path = os.path.join(workdir, f"xray_w{idx}.json")
+# ============================================================
+# QUALITY SCORING
+# ============================================================
 
-    outbound = link_outbound(item["raw"])
-    if outbound is None:
-        return {**item, "alive": False, "status": "UNSUPPORTED", "ping": 0,
-                "loc": "", "ip": "", "gemini": False, "quality_ok": True,
-                "q_fail": "", "google_loc": ""}
+def calculate_quality_score(result):
+    """
+    Score: 0-100
 
-    cfg = {
-        "log": {"loglevel": "none"},
-        "inbounds": [{"port": port, "listen": "127.0.0.1", "protocol": "socks",
-                      "settings": {"auth": "noauth", "udp": True}}],
-        "outbounds": [outbound, {"protocol": "freedom", "tag": "direct"}],
-    }
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f)
+    Latency:      35 points
+    P95:          20 points
+    Jitter:       20 points
+    Success rate: 15 points
+    Quality test: 10 points
 
-    trace_t = max(3, int(round(max_latency_ms / 1000)))
-    res = {**item, "alive": False, "status": "DEAD", "ping": 0, "loc": "",
-           "ip": "", "gemini": False, "quality_ok": True, "q_fail": "",
-           "google_loc": ""}
-    proc = None
-    try:
-        proc = subprocess.Popen([xray_path, "run", "-c", cfg_path],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
-        time.sleep(0.3)
+    This is a relative engineering score, not a measured
+    guarantee of real-world application performance.
+    """
 
-        t0 = time.time()
-        trace = curl_text(["-s", "-m", str(trace_t), "--socks5-hostname",
-                           f"127.0.0.1:{port}",
-                           "https://www.cloudflare.com/cdn-cgi/trace"], trace_t)
-        ping = int((time.time() - t0) * 1000)
+    median = result.get("median", 0)
+    p95 = result.get("p95", 0)
+    jitter = result.get("jitter", 0)
+    success = result.get("success_rate", 0)
 
-        loc = re.search(r"^loc=([A-Z]{2})$", trace, re.M)
-        if not loc or ping > max_latency_ms:
-            res["status"] = "TIMEOUT" if not loc else "SLOW"
-            return res
-        ip_m = re.search(r"^ip=(\S+)$", trace, re.M)
-        res.update(alive=True, ping=ping, loc=loc.group(1),
-                   ip=ip_m.group(1) if ip_m else "")
+    latency_score = max(0, 35 * (1 - median / 5000))
+    p95_score = max(0, 20 * (1 - p95 / 8000))
+    jitter_score = max(0, 20 * (1 - jitter / 2000))
+    success_score = 15 * success / 100
 
-        # Special Exception for Iran (IR):
-        # Iran configs cannot unlock Gemini, but are kept as a special domestic/intranet/tunnel
-        # utility if they pass the quality battery (keep-alive, download, upload).
-        if res["loc"] == "IR":
-            res["gemini"] = False
-            res["status"] = "PASS_IRAN"
-            if qcfg["enabled"]:
-                q_ok, q_why = quality_battery(port, qcfg, workdir)
-                res["quality_ok"] = q_ok
-                res["q_fail"] = q_why
-                if not q_ok:
-                    res["status"] = "IRAN_QFAIL"
-            return res
+    quality_score = 10 if result.get("quality_ok") else 0
 
-        if res["loc"] not in allowed:
-            res["status"] = "OTHER_COUNTRY"
-            return res
+    score = (
+        latency_score +
+        p95_score +
+        jitter_score +
+        success_score +
+        quality_score
+    )
 
-        # deep Gemini check:
-        # Request gemini.google.com/app with -i (include response headers) without -L.
-        # Avoiding -L prevents curl from getting stuck/timed out on Google's /sorry/ captcha page.
-        # - HTTP 200: Direct app shell. We check body size, geo-block text, and vXmutd country.
-        # - HTTP 301/302/303/307: Redirect to accounts.google.com, consent.google.com, or sorry.
-        #   If it redirects to a valid Google domain (and NOT support.google.com), it's a valid node!
-        gemini_cmd = [
-            "-s", "-i", "-m", str(gemini_timeout),
-            "--socks5-hostname", f"127.0.0.1:{port}",
-            "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-            "-H", "Accept-Language: en-US,en;q=0.9",
+    return round(max(0, min(100, score)), 2)
+
+
+# ============================================================
+# GEMINI DEEP CHECK
+# ============================================================
+
+def gemini_check(port, cfg):
+    socks = [
+        "--socks5-hostname",
+        f"127.0.0.1:{port}"
+    ]
+
+    last_status = "GEMINI_BLOCKED"
+    last_google_loc = ""
+
+    for attempt in range(cfg["gemini_retry"] + 1):
+        command = [
+            "-s",
+            "-i",
+            "-m", str(cfg["gemini_timeout_s"]),
+            "--max-redirs", "0",
+            *socks,
+            "-H",
+            "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/130.0.0.0 Safari/537.36",
+            "-H",
+            "Accept-Language: en-US,en;q=0.9",
             "https://gemini.google.com/app"
         ]
-        rc, gout = curl_run(gemini_cmd, gemini_timeout)
-        header_text, _, body = gout.partition("\r\n\r\n")
-        if not body:
-            header_text, _, body = gout.partition("\n\n")
 
-        lines = header_text.splitlines()
-        status_line = lines[0] if lines else ""
-        code_match = re.search(r"HTTP/\S+\s+(\d+)", status_line)
-        code = code_match.group(1) if code_match else ""
+        rc, output = curl_run(
+            command, cfg["gemini_timeout_s"]
+        )
 
-        loc_header = ""
-        for l in lines:
-            if l.lower().startswith("location:"):
-                loc_header = l.partition(":")[2].strip().lower()
+        # Extract the last HTTP response header block.
+        header_blocks = re.split(
+            r"\r?\n\r?\n", output
+        )
+
+        header_text = ""
+        body = ""
+
+        for index, block in enumerate(header_blocks):
+            if re.match(r"HTTP/\S+\s+\d+", block):
+                header_text = block
+                body = "\n\n".join(header_blocks[index+1:])
                 break
 
+        lines = header_text.splitlines()
+
+        status_line = lines[0] if lines else ""
+
+        code_match = re.search(
+            r"HTTP/\S+\s+(\d+)", status_line
+        )
+
+        code = code_match.group(1) if code_match else ""
+
+        location = ""
+
+        for line in lines:
+            if line.lower().startswith("location:"):
+                location = line.partition(":")[2].strip().lower()
+                break
+
+        # Temporary HTTP failure -> retry
+        if code in TRANSIENT_HTTP_CODES:
+            last_status = f"HTTP_{code}"
+
+            if attempt < cfg["gemini_retry"]:
+                time.sleep(cfg["gemini_retry_delay_s"])
+                continue
+
+            return False, last_status, ""
+
+        # Transport errors -> retry
+        if rc != 0 and attempt < cfg["gemini_retry"]:
+            time.sleep(cfg["gemini_retry_delay_s"])
+            continue
+
         body_lower = body.lower()
-        has_block_text = any(pat in body_lower for pat in BLOCKED_PATTERNS)
 
-        # Extract Google's actual detected country code from WIZ_global_data
-        # Format in Gemini web app HTML: "vXmutd":"%.@.\"US\",\"ZZ\",..."
-        g_loc_match = re.search(r'["\']vXmutd["\']\s*:\s*["\']%\.@\.\\?["\']([A-Z]{2})\\?["\']', body)
-        google_loc = g_loc_match.group(1).upper() if g_loc_match else ""
-        res["google_loc"] = google_loc
+        blocked = any(
+            pattern in body_lower
+            for pattern in BLOCKED_PATTERNS
+        )
 
-        # Google detected country validation:
-        # 1. Must NOT be an unsupported/sanctioned Gemini country (RU, IR, CN, KP, CU, SY, BY)
-        # 2. If google_loc is detected, it must be in the allowed_countries list
-        google_geo_ok = True
+        # Extract Google detected country
+        match = re.search(
+            r'["\']vXmutd["\']\s*:\s*["\']%\.@\.\\?["\']'
+            r'([A-Z]{2})\\?["\']',
+            body
+        )
+
+        google_loc = (
+            match.group(1).upper()
+            if match else ""
+        )
+
+        last_google_loc = google_loc
+
+        geo_ok = True
+
         if google_loc:
-            if google_loc in UNSUPPORTED_GEMINI_COUNTRIES or google_loc not in allowed:
-                google_geo_ok = False
+            if (
+                google_loc in UNSUPPORTED_GEMINI_COUNTRIES or
+                google_loc not in cfg["allowed_countries"]
+            ):
+                geo_ok = False
 
-        gemini_pass = False
-        if rc == 0 and google_geo_ok and not has_block_text:
+        passed = False
+
+        if rc == 0 and geo_ok and not blocked:
             if code == "200" and len(body) > MIN_GEMINI_HTML_LEN:
-                gemini_pass = True
+                passed = True
+
             elif code in ("301", "302", "303", "307"):
-                # Must NOT redirect to support.google.com (unsupported region article)
-                # and must target a legitimate Google domain (accounts, consent, sorry, gemini)
-                if ("support.google.com" not in loc_header and
-                        any(dom in loc_header for dom in ("gemini.google.com", "accounts.google.com", "consent.google.com", "google.com"))):
-                    gemini_pass = True
+                valid_domains = (
+                    "gemini.google.com",
+                    "accounts.google.com",
+                    "consent.google.com",
+                    "google.com"
+                )
 
-        if gemini_pass:
-            res["gemini"] = True
-            res["status"] = "PASS_GEMINI"
-        else:
-            res["status"] = "GEMINI_BLOCKED"
+                if (
+                    "support.google.com" not in location and
+                    any(domain in location for domain in valid_domains)
+                ):
+                    passed = True
 
-        # stage 3: quality battery for everything about to enter the sub
-        if qcfg["enabled"]:
-            q_ok, q_why = quality_battery(port, qcfg, workdir)
-            res["quality_ok"] = q_ok
-            res["q_fail"] = q_why
-            if not q_ok and res["status"] == "PASS_GEMINI":
-                res["status"] = "GEMINI_QFAIL"
-        return res
-    except Exception:
-        res["status"] = "ERROR"
-        return res
+        if passed:
+            return True, "PASS_GEMINI", google_loc
+
+        return False, "GEMINI_BLOCKED", google_loc
+
+    return False, last_status, last_google_loc
+
+
+# ============================================================
+# SINGLE NODE TEST
+# ============================================================
+
+def test_config(xray_path, item, cfg, workdir):
+    idx = worker_index()
+
+    port = cfg["base_port"] + idx
+    cfg_path = os.path.join(
+        workdir, f"xray_w{idx}.json"
+    )
+
+    outbound = link_outbound(item["raw"])
+
+    result = {
+        **item,
+        "alive": False,
+        "status": "DEAD",
+        "loc": "",
+        "ip": "",
+        "ping": 0,
+        "median": 0,
+        "p95": 0,
+        "jitter": 0,
+        "success_rate": 0,
+        "samples": [],
+        "gemini": False,
+        "google_loc": "",
+        "quality_ok": True,
+        "q_fail": "",
+        "quality_score": 0
+    }
+
+    if outbound is None:
+        result["status"] = "UNSUPPORTED"
+        return result
+
+    xray_config = {
+        "log": {"loglevel": "none"},
+        "inbounds": [{
+            "port": port,
+            "listen": "127.0.0.1",
+            "protocol": "socks",
+            "settings": {
+                "auth": "noauth",
+                "udp": True
+            }
+        }],
+        "outbounds": [
+            outbound,
+            {"protocol": "freedom", "tag": "direct"}
+        ]
+    }
+
+    proc = None
+
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            json.dump(xray_config, f)
+
+        proc = start_xray(
+            xray_path, cfg_path, port
+        )
+
+        # Multi-sample latency
+        latency = measure_latency(port, cfg)
+
+        result.update({
+            "samples": latency["samples"],
+            "success_rate": latency["success_rate"],
+            "median": latency["median"],
+            "p95": latency["p95"],
+            "jitter": latency["jitter"],
+            "ping": latency["median"]
+        })
+
+        if not latency["passed"]:
+            result["status"] = "UNSTABLE"
+
+            if len(latency["samples"]) < cfg["ping_min_success"]:
+                result["status"] = "PING_FAILURE"
+
+            return result
+
+        # Location and egress IP
+        rc, trace = curl_run([
+            "-s",
+            "-m", "8",
+            "--socks5-hostname", f"127.0.0.1:{port}",
+            "https://www.cloudflare.com/cdn-cgi/trace"
+        ], 8)
+
+        if rc != 0:
+            result["status"] = "TRACE_FAILURE"
+            return result
+
+        loc = re.search(
+            r"^loc=([A-Z]{2})$", trace, re.M
+        )
+
+        ip_match = re.search(
+            r"^ip=(\S+)$", trace, re.M
+        )
+
+        if not loc:
+            result["status"] = "TRACE_FAILURE"
+            return result
+
+        country = loc.group(1)
+
+        result.update({
+            "alive": True,
+            "loc": country,
+            "ip": ip_match.group(1) if ip_match else ""
+        })
+
+        # Iran exception
+        if country == "IR":
+            result["status"] = "PASS_IRAN"
+
+            if cfg["quality"]["enabled"]:
+                q_ok, reason = quality_battery(
+                    port, cfg["quality"], workdir
+                )
+
+                result["quality_ok"] = q_ok
+                result["q_fail"] = reason
+
+                if not q_ok:
+                    result["status"] = "IRAN_QFAIL"
+
+            result["quality_score"] = calculate_quality_score(
+                result
+            )
+
+            return result
+
+        if country not in cfg["allowed_countries"]:
+            result["status"] = "OTHER_COUNTRY"
+            return result
+
+        # Gemini
+        gemini_ok, status, google_loc = gemini_check(
+            port, {
+                **cfg,
+                "allowed_countries": cfg["allowed_countries"]
+            }
+        )
+
+        result["gemini"] = gemini_ok
+        result["google_loc"] = google_loc
+        result["status"] = status
+
+        # Quality battery
+        if cfg["quality"]["enabled"]:
+            q_ok, reason = quality_battery(
+                port, cfg["quality"], workdir
+            )
+
+            result["quality_ok"] = q_ok
+            result["q_fail"] = reason
+
+            if not q_ok and gemini_ok:
+                result["status"] = "GEMINI_QFAIL"
+
+        result["quality_score"] = calculate_quality_score(
+            result
+        )
+
+        return result
+
+    except Exception as exc:
+        result["status"] = (
+            "XRAY_START_FAILURE"
+            if "XRAY_PORT_NOT_READY" in str(exc)
+            else "ERROR"
+        )
+
+        return result
+
     finally:
         if proc is not None:
             proc.kill()
+
             try:
                 proc.wait(timeout=3)
             except Exception:
                 pass
+
         try:
             os.remove(cfg_path)
         except OSError:
             pass
 
 
-# ---------------------------------------------------------------- greynoise
+# ============================================================
+# GREYNOISE
+# ============================================================
 
-def extract_candidate_ips(r):
+def extract_candidate_ips(result):
     ips = set()
-    egress_ip = r.get("ip", "")
-    if egress_ip and re.match(r"^\d+\.\d+\.\d+\.\d+$", egress_ip):
-        ips.add(egress_ip)
-    m = re.search(r"@([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):", r.get("raw", ""))
-    if m:
-        ips.add(m.group(1))
+
+    egress = result.get("ip", "")
+
+    if egress and re.match(
+        r"^\d+\.\d+\.\d+\.\d+$", egress
+    ):
+        ips.add(egress)
+
+    match = re.search(
+        r"@([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):",
+        result.get("raw", "")
+    )
+
+    if match:
+        ips.add(match.group(1))
+
     return ips
 
 
-def query_greynoise_classification(ip, timeout=4):
-    """
-    Query GreyNoise Community API for IP threat intelligence.
-    Returns: 'clean', 'unknown', 'benign', 'suspicious', 'malicious', or 'error'
-    """
-    if not ip or not re.match(r"^\d+\.\d+\.\d+\.\d+$", ip):
-        return "clean"
+def query_greynoise(ip, timeout=4):
     url = f"https://api.greynoise.io/v3/community/{ip}"
-    req = urllib.request.Request(url, headers={"User-Agent": "curl/8.2.1"})
+
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "curl/8.2.1"}
+    )
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode())
-            return data.get("classification", "unknown").lower()
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return "clean"  # 404 = IP not observed scanning the internet
+        with urllib.request.urlopen(
+            req, timeout=timeout
+        ) as response:
+            data = json.loads(
+                response.read().decode()
+            )
+
+            return data.get(
+                "classification", "unknown"
+            ).lower()
+
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "clean"
+
         return "error"
+
     except Exception:
         return "error"
 
 
-def filter_candidates_by_greynoise(candidates, blocked_classes, max_workers=5):
-    """
-    Check egress and server IPs of candidate configs against GreyNoise Community API.
-    Drops candidates whose IP classification is in blocked_classes (e.g. {'suspicious', 'malicious'}).
-    Fails-open on API errors or timeouts (never drops when GreyNoise is unreachable).
-    Returns: (kept_candidates, excluded_candidates)
-    """
-    if not candidates or not blocked_classes:
+def filter_greynoise(candidates, blocked, workers=5):
+    if not candidates or not blocked:
         return list(candidates), []
 
-    cand_ips = {}
-    all_ips = set()
-    for r in candidates:
-        ips = extract_candidate_ips(r)
-        cand_ips[id(r)] = ips
-        all_ips.update(ips)
+    node_ips = {
+        id(item): extract_candidate_ips(item)
+        for item in candidates
+    }
 
-    unique_ips = sorted(list(all_ips))
-    if not unique_ips:
-        return list(candidates), []
+    unique_ips = sorted(
+        set().union(*node_ips.values())
+    )
 
-    ip_classifications = {}
-    with ThreadPoolExecutor(max_workers=min(max_workers, len(unique_ips))) as ex:
-        futs = {ex.submit(query_greynoise_classification, ip): ip for ip in unique_ips}
-        for fut in futs:
-            ip = futs[fut]
-            try:
-                ip_classifications[ip] = fut.result()
-            except Exception:
-                ip_classifications[ip] = "error"
+    classifications = {}
+
+    if unique_ips:
+        with ThreadPoolExecutor(
+            max_workers=min(workers, len(unique_ips))
+        ) as pool:
+
+            futures = {
+                pool.submit(query_greynoise, ip): ip
+                for ip in unique_ips
+            }
+
+            for future in as_completed(futures):
+                ip = futures[future]
+
+                try:
+                    classifications[ip] = future.result()
+                except Exception:
+                    classifications[ip] = "error"
 
     kept = []
     excluded = []
-    for r in candidates:
-        ips = cand_ips.get(id(r), set())
-        bad_class = None
-        for ip in ips:
-            cls = ip_classifications.get(ip, "clean")
-            if cls in blocked_classes:
-                bad_class = (cls, ip)
+
+    for item in candidates:
+        bad = None
+
+        for ip in node_ips[id(item)]:
+            cls = classifications.get(ip, "clean")
+
+            if cls in blocked:
+                bad = (cls, ip)
                 break
-        if bad_class:
-            r["greynoise_class"] = bad_class[0]
-            r["greynoise_ip"] = bad_class[1]
-            excluded.append(r)
+
+        if bad:
+            item["greynoise_class"] = bad[0]
+            item["greynoise_ip"] = bad[1]
+            excluded.append(item)
         else:
-            kept.append(r)
+            kept.append(item)
 
     return kept, excluded
 
 
-# ---------------------------------------------------------------- report
+# ============================================================
+# RANKING
+# ============================================================
+
+def rank_results(results):
+    """
+    Gemini nodes are ranked by:
+    1. Quality score
+    2. Median latency
+    3. P95
+    4. Jitter
+
+    This prevents a single low ping from dominating ranking.
+    """
+
+    return sorted(
+        results,
+        key=lambda r: (
+            -r.get("quality_score", 0),
+            r.get("median", float("inf")),
+            r.get("p95", float("inf")),
+            r.get("jitter", float("inf"))
+        )
+    )
+
+
+# ============================================================
+# REPORT
+# ============================================================
 
 def sub_short_name(url):
-    m = re.search(r"github(?:usercontent)?\.com/([^/]+)/", url)
-    owner = (m.group(1) + "/") if m else ""
-    tail = [p for p in url.rstrip("/").split("/") if p]
+    match = re.search(
+        r"github(?:usercontent)?\.com/([^/]+)/", url
+    )
+
+    owner = match.group(1) + "/" if match else ""
+
+    tail = [
+        part for part in url.rstrip("/").split("/")
+        if part
+    ]
+
     return (owner + (tail[-1] if tail else ""))[:42]
 
 
-def write_report(path, sub_stats, summary, gemini_ok, started, prefix):
+def write_report(
+    path, sub_stats, summary, gemini_nodes, started, prefix
+):
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
-    run_link = (f"https://github.com/{repo}/actions/runs/{run_id}"
-                if repo and run_id else "_local run_")
-    xray_ver = os.environ.get("XRAY_VERSION", "n/a")
-    cc = Counter(r["loc"] for r in gemini_ok)
-    s = summary
 
-    lines = ["# Github-Gemini — Build Report", ""]
-    lines.append(f"- **Run:** {run_link}")
-    lines.append(f"- **Date (UTC):** {time.strftime('%Y-%m-%d %H:%M')}")
-    lines.append(f"- **Duration:** {int((time.time() - started) / 60)} min")
-    lines.append(f"- **Xray core:** {xray_ver}")
-    lines += ["", "## Funnel", ""]
-    if s.get("no_fp"):
-        lines.append(f"- **No-fingerprint excluded:** {s['no_fp']} configs "
-                     f"(require_fingerprint=true — no uTLS fp in link)")
-    lines.append(f"- **Tested:** {s['tested']} configs — **alive:** {s['alive']} "
-                 f"({s['allowed_alive']} in allowed countries, "
-                 f"{s['foreign_alive']} in other countries skipped)")
-    lines.append(f"- **Gemini-OK:** {s['raw_gemini']} of {s['allowed_alive']} "
-                 f"({s['blocked']} Gemini-blocked)")
-    if s["qf"]:
-        qs = ", ".join(f"{k}={v}" for k, v in
-                       sorted(s["qf"].items(), key=lambda x: -x[1]))
-        lines.append(f"- **Quality rejects:** {sum(s['qf'].values())} ({qs}) — "
-                     f"ka=keep-alive, jitter, dl=download/speed, up=upload")
-    if s.get("gn_excluded"):
-        lines.append(f"- **GreyNoise excluded:** {s['gn_excluded']} configs "
-                     f"(super-noisy / suspicious / malicious scanner IPs filtered out)")
-    lines.append(f"- **In sub:** **{s['in_sub']}** configs = "
-                 f"**{s['gemini_in_sub']}** \u264aGemini"
-                 + (f" + **{s['iran_in_sub']}** Iran (\U0001f1ee\U0001f1f7 domestic/tunnel)" if s.get("iran_in_sub") else "")
-                 + f" + **{s['alive_in_sub']}** alive-only "
-                 f"(allowed country, no Gemini, passed quality)")
-    if s.get("alive_excluded"):
-        lines.append(f"- **Excluded alive-only:** {s['alive_excluded']} configs "
-                     f"passed quality but are NOT in the sub "
-                     f"(include_alive_no_gemini=false)")
-    lines += ["", "## \u264aGemini configs in sub by country", ""]
-    if cc:
-        lines += ["| Country | Gemini-OK |", "|---|---|"]
-        for c, n in cc.most_common():
-            lines.append(f"| {c} {flag_of(c)} | {n} |")
-    else:
-        lines.append("_none_")
-    lines += ["", "## Per-subscription performance", "",
-              "| # | Subscription | Fetched | Unique | Alive | Gemini OK |",
-              "|---|---|---|---|---|---|"]
-    for i, st in enumerate(sub_stats, 1):
-        lines.append(f"| {i} | {sub_short_name(st['url'])} | {st['fetched']} | "
-                     f"{st['unique']} | {st['alive']} | {st['gemini']} |")
-    tot = {k: sum(s[k] for s in sub_stats)
-           for k in ("fetched", "unique", "alive", "gemini")}
-    lines.append(f"| | **TOTAL** | **{tot['fetched']}** | **{tot['unique']}** | "
-                 f"**{tot['alive']}** | **{tot['gemini']}** |")
+    run_link = (
+        f"https://github.com/{repo}/actions/runs/{run_id}"
+        if repo and run_id else "Local run"
+    )
+
+    lines = [
+        "# Github-Gemini — Build Report",
+        "",
+        f"- **Run:** {run_link}",
+        f"- **Date UTC:** {time.strftime('%Y-%m-%d %H:%M')}",
+        f"- **Duration:** {int((time.time()-started)/60)} min",
+        "",
+        "## Funnel",
+        "",
+        f"- Tested: {summary['tested']}",
+        f"- Alive: {summary['alive']}",
+        f"- Gemini OK: {summary['raw_gemini']}",
+        f"- Quality rejects: {summary['quality_rejects']}",
+        f"- GreyNoise excluded: {summary['gn_excluded']}",
+        f"- Final subscription: {summary['in_sub']}",
+        "",
+        "## Latency and stability",
+        "",
+        f"- Median ping: {summary['median_ping']} ms",
+        f"- Median P95: {summary['median_p95']} ms",
+        f"- Median jitter: {summary['median_jitter']} ms",
+        "",
+        "## Gemini nodes ranking",
+        "",
+        "| Rank | Country | Score | Median | P95 | Jitter | Success |",
+        "|---:|---|---:|---:|---:|---:|---:|"
+    ]
+
+    for index, node in enumerate(gemini_nodes, 1):
+        lines.append(
+            f"| {index} | {node['loc']} | "
+            f"{node['quality_score']} | "
+            f"{node['median']} | {node['p95']} | "
+            f"{node['jitter']} | "
+            f"{node['success_rate']:.0f}% |"
+        )
+
+    lines += [
+        "",
+        "## Per-subscription statistics",
+        "",
+        "| Subscription | Fetched | Unique | Alive | Gemini |",
+        "|---|---:|---:|---:|---:|"
+    ]
+
+    for st in sub_stats:
+        lines.append(
+            f"| {sub_short_name(st['url'])} | "
+            f"{st['fetched']} | {st['unique']} | "
+            f"{st['alive']} | {st['gemini']} |"
+        )
+
+    lines += [
+        "",
+        "## Status",
+        "",
+        "Quality score is an engineering ranking metric, "
+        "not a guarantee of application performance.",
+        ""
+    ]
+
     if repo:
-        lines += ["", f"**Subscription:** https://raw.githubusercontent.com/"
-                      f"{repo}/main/{prefix}.txt"]
+        lines.append(
+            f"Subscription: https://raw.githubusercontent.com/"
+            f"{repo}/main/{prefix}.txt"
+        )
+
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines).rstrip() + "\n")
+        f.write("\n".join(lines))
 
 
-def git_commit_outputs(prefix):
-    """On GitHub Actions the workflow's 'Commit new subscription' step handles
-    all git operations.  Returning False here tells the caller that nothing was
-    committed yet so the workflow step will take over.
-    On a local run this function is also a no-op (git push requires credentials
-    that are not available locally by default)."""
-    return False
-
-
-# ---------------------------------------------------------------- main
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
-    ap = argparse.ArgumentParser(description="Github-Gemini subscription builder")
-    ap.add_argument("--settings", default="settings.json")
-    ap.add_argument("--configs-file", help="skip downloads; test this local file")
-    ap.add_argument("--out-prefix", default="Github-Gemini")
-    ap.add_argument("--xray", help="path to xray binary")
-    ap.add_argument("--workers", type=int)
-    ap.add_argument("--max-configs", type=int)
-    ap.add_argument("--dry-run", action="store_true",
-                    help="parse + dedup only, no testing")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(
+        description="Github-Gemini Subscription Builder v2"
+    )
 
-    settings = {}
-    if os.path.isfile(args.settings):
-        with open(args.settings, "r", encoding="utf-8") as f:
-            settings = json.load(f)
+    parser.add_argument("--settings", default="settings.json")
+    parser.add_argument("--configs-file")
+    parser.add_argument("--out-prefix", default="Github-Gemini")
+    parser.add_argument("--xray")
+    parser.add_argument("--workers", type=int)
+    parser.add_argument("--max-configs", type=int)
+    parser.add_argument("--dry-run", action="store_true")
 
-    allowed = set(settings.get("allowed_countries",
-                 ["US", "CA", "DE", "FR", "NL", "GB", "CH", "NO", "TR", "AE", "SG", "AU", "NZ", "FI", "SE", "IE", "BE"]))
-    workers = args.workers or int(settings.get("workers", 24))
-    max_latency = int(settings.get("max_latency_ms", 5000))
-    gemini_timeout = int(settings.get("gemini_timeout_s", 6))
-    base_port = int(settings.get("base_port", 28100))
-    max_configs = args.max_configs or int(settings.get("max_configs", 20000))
-    budget_min = float(settings.get("runtime_budget_min", 90))
-    include_alive = bool(settings.get("include_alive_no_gemini", True))
-    require_fp = bool(settings.get("require_fingerprint", False))
-    gn_enabled = bool(settings.get("greynoise_filter", True))
-    gn_blocked = set(c.lower() for c in settings.get("greynoise_block_classifications", ["suspicious", "malicious"]))
-    qcfg = {
-        "enabled":        bool(settings.get("quality_test", True)),
-        "ka_requests":    int(settings.get("ka_requests", 6)),
-        "ka_req_timeout": int(settings.get("ka_req_timeout", 2)),
-        "ka_spread":      float(settings.get("ka_spread", 8)),
-        "dl_bytes":       int(settings.get("dl_bytes", 2500000)),
-        "dl_min_bps":     int(settings.get("dl_min_bps", 30000)),
-        "dl_stall":       int(settings.get("dl_stall_secs", 3)),
-        "dl_max":         int(settings.get("dl_max_secs", 12)),
-        "up_bytes":       int(settings.get("up_bytes", 524288)),
-        "up_max":         int(settings.get("up_max_secs", 10)),
-    }
+    args = parser.parse_args()
+
+    settings = load_settings(args.settings)
+    cfg = get_settings(settings, args)
+
+    cfg["allowed_countries"] = set(
+        settings.get("allowed_countries", list(DEFAULT_ALLOWED))
+    )
 
     started = time.time()
-    print("=" * 70)
-    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER")
-    print(f"       workers={workers}  max_latency={max_latency}ms  "
-          f"countries={','.join(sorted(allowed))}")
-    print("=" * 70, flush=True)
 
-    if args.dry_run:
-        args.xray = None  # not needed
+    print("=" * 75)
+    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2")
+    print("=" * 75)
 
-    # 1. collect configs
+    print(
+        f"Workers={cfg['workers']} | "
+        f"Samples={cfg['ping_samples']} | "
+        f"Minimum successful={cfg['ping_min_success']} | "
+        f"P95 limit={cfg['ping_p95_max_ms']}ms"
+    )
+
+    print(
+        f"Runtime budget={cfg['runtime_budget_min']} minutes"
+    )
+
+    # --------------------------------------------------------
+    # 1. Collect
+    # --------------------------------------------------------
+
     if args.configs_file:
-        items, sub_stats = load_local_configs(args.configs_file, require_fp)
+        items, sub_stats = load_local_configs(
+            args.configs_file,
+            cfg["require_fingerprint"]
+        )
+
     else:
         urls = settings.get("subscription_urls", [])
-        if not urls:
-            print("[!] no subscription_urls in settings and no --configs-file")
-            sys.exit(2)
-        print(f"[*] downloading {len(urls)} subscriptions ...", flush=True)
-        items, sub_stats = download_subs(urls, require_fp)
 
-    total_no_fp = sum(st.get("no_fp", 0) for st in sub_stats)
+        if not urls:
+            print("[!] No subscription URLs found.")
+            sys.exit(2)
+
+        print(f"[*] Downloading {len(urls)} subscriptions...")
+
+        items, sub_stats = collect_items(
+            urls,
+            cfg["require_fingerprint"]
+        )
+
+    total_no_fp = sum(
+        st.get("no_fp", 0) for st in sub_stats
+    )
+
     total_unique = len(items)
-    if total_unique > max_configs:
-        items = items[:max_configs]
-    print(f"[+] unique configs: {total_unique}"
-          + (f" (testing first {len(items)})" if total_unique > len(items) else "")
-          + (f" | excluded {total_no_fp} without fingerprint"
-             if require_fp and total_no_fp else ""))
+
+    if total_unique > cfg["max_configs"]:
+        items = items[:cfg["max_configs"]]
+
+    print(
+        f"[+] Unique configs: {total_unique}"
+        + (
+            f" | excluded no-fingerprint: {total_no_fp}"
+            if total_no_fp else ""
+        )
+    )
 
     if args.dry_run:
-        ok = sum(1 for it in items if link_outbound(it["raw"]) is not None)
-        print(f"[dry-run] parseable: {ok}/{len(items)}  "
-              f"unsupported: {len(items) - ok}")
-        for st in sub_stats:
-            print(f"    {st['url'][:70]:<70} fetched={st['fetched']} unique={st['unique']}")
+        parseable = sum(
+            1 for item in items
+            if link_outbound(item["raw"]) is not None
+        )
+
+        print(
+            f"[DRY RUN] Parseable: {parseable}/{len(items)}"
+        )
+
         sys.exit(0)
 
-    # 2. xray
-    xray_path = find_xray(args.xray)
-    if not xray_path:
-        print("[!] xray binary not found — pass --xray PATH")
-        sys.exit(2)
-    print(f"[+] xray: {xray_path}")
+    # --------------------------------------------------------
+    # 2. Xray
+    # --------------------------------------------------------
 
-    workdir = os.path.join(os.environ.get("RUNNER_TEMP", os.environ.get("TEMP", "/tmp")),
-                           "gemini_tester")
+    xray_path = find_xray(args.xray)
+
+    if not xray_path:
+        print("[!] Xray binary not found.")
+        sys.exit(2)
+
+    print(f"[+] Xray: {xray_path}")
+
+    workdir = os.path.join(
+        os.environ.get(
+            "RUNNER_TEMP",
+            os.environ.get("TEMP", "/tmp")
+        ),
+        "gemini_tester"
+    )
+
     os.makedirs(workdir, exist_ok=True)
 
-    # 3. parallel test
-    print(f"[*] testing {len(items)} configs with {workers} workers "
-          f"(budget {budget_min:.0f} min) ...", flush=True)
+    # --------------------------------------------------------
+    # 3. Bounded parallel testing
+    # --------------------------------------------------------
+
+    print(
+        f"[*] Testing {len(items)} configs "
+        f"with {cfg['workers']} workers..."
+    )
 
     results = []
-    deadline = started + budget_min * 60
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = {pool.submit(test_config, xray_path, it, base_port, max_latency,
-                            allowed, gemini_timeout, workdir, qcfg): it
-                for it in items}
-        done = 0
-        for fut in as_completed(futs):
-            done += 1
-            res = fut.result()
-            results.append(res)
-            name = res["name"][:38]
-            tag = f"[{done}/{len(items)}]"
-            g_hint = f" (Google:{res['google_loc']})" if res.get("google_loc") and res["google_loc"] != res["loc"] else ""
-            if res["status"] == "PASS_GEMINI":
-                tprint(f"{tag} PASS {res['loc']} {res['ping']:>5}ms gemini=OK{g_hint}  {name}")
-            elif res["status"] == "GEMINI_QFAIL":
-                tprint(f"{tag} QF   {res['loc']} {res['ping']:>5}ms "
-                       f"gemini=OK qfail={res['q_fail']}  {name}")
-            elif res["status"] == "PASS_IRAN":
-                tprint(f"{tag} PASS IR {res['ping']:>5}ms iran=OK (quality passed)  {name}")
-            elif res["status"] == "IRAN_QFAIL":
-                tprint(f"{tag} QF   IR {res['ping']:>5}ms iran=FAIL qfail={res['q_fail']}  {name}")
-            elif res["status"] == "GEMINI_BLOCKED":
-                blk_hint = f" (Google:{res['google_loc']})" if res.get("google_loc") else ""
-                tprint(f"{tag} blk  {res['loc']} {res['ping']:>5}ms gemini=NO{blk_hint}  {name}")
-            elif res["status"] == "OTHER_COUNTRY":
-                tprint(f"{tag} skip {res['loc']:>2} {res['ping']:>5}ms           {name}")
-            elif res["alive"]:
-                tprint(f"{tag} slow {res['loc']:>2} {res['ping']:>5}ms           {name}")
-            else:
-                tprint(f"{tag} dead          --              {name}")
-            if time.time() > deadline and done < len(items):
-                tprint(f"[!] runtime budget reached — cancelling remaining tests")
-                for f2 in futs:
-                    f2.cancel()
+
+    deadline = (
+        started +
+        cfg["runtime_budget_min"] * 60
+    )
+
+    done = 0
+    cancelled = 0
+
+    # Bounded submission:
+    # Never submit the entire 20,000-node list at once.
+    iterator = iter(items)
+
+    with ThreadPoolExecutor(
+        max_workers=cfg["workers"]
+    ) as pool:
+
+        pending = {}
+
+        def submit_next():
+            if time.monotonic() >= deadline:
+                return False
+
+            try:
+                item = next(iterator)
+            except StopIteration:
+                return False
+
+            future = pool.submit(
+                test_config,
+                xray_path,
+                item,
+                cfg,
+                workdir
+            )
+
+            pending[future] = item
+
+            return True
+
+        for _ in range(min(cfg["workers"], len(items))):
+            if not submit_next():
                 break
 
-    # 4. build subscription (quality gate applies to every entry)
-    gemini_ok = sorted([r for r in results if r["gemini"] and r["quality_ok"]],
-                       key=lambda r: r["ping"])
-    iran_ok = sorted([r for r in results if r["loc"] == "IR" and r["alive"] and r["quality_ok"]],
-                     key=lambda r: r["ping"])
-    alive_only = sorted([r for r in results if r["alive"] and not r["gemini"]
-                         and r["loc"] in allowed and r["loc"] != "IR" and r["quality_ok"]],
-                        key=lambda r: r["ping"])
+        while pending:
+            remaining = deadline - time.monotonic()
 
-    # GreyNoise threat intelligence filter (drop suspicious/malicious scanner IPs)
+            if remaining <= 0:
+                print("[!] Runtime budget reached.")
+
+                for future in pending:
+                    if future.cancel():
+                        cancelled += 1
+
+                break
+
+            completed, _ = concurrent.futures.wait(
+                pending,
+                timeout=min(remaining, 1),
+                return_when=concurrent.futures.FIRST_COMPLETED
+            )
+
+            for future in completed:
+                pending.pop(future)
+
+                try:
+                    result = future.result()
+                except Exception:
+                    result = {
+                        **{},
+                        "alive": False,
+                        "gemini": False,
+                        "quality_ok": False,
+                        "status": "ERROR",
+                        "quality_score": 0,
+                        "q_fail": ""
+                    }
+
+                results.append(result)
+                done += 1
+
+                status = result.get("status", "ERROR")
+                name = result.get("name", "unknown")[:35]
+
+                if status == "PASS_GEMINI":
+                    tprint(
+                        f"[{done}] PASS {result['loc']} "
+                        f"score={result['quality_score']:.1f} "
+                        f"median={result['median']:.0f}ms "
+                        f"P95={result['p95']:.0f}ms "
+                        f"jitter={result['jitter']:.0f}ms "
+                        f"{name}"
+                    )
+
+                elif status == "PASS_IRAN":
+                    tprint(
+                        f"[{done}] IRAN "
+                        f"median={result['median']:.0f}ms "
+                        f"score={result['quality_score']:.1f} "
+                        f"{name}"
+                    )
+
+                else:
+                    tprint(
+                        f"[{done}] {status:<20} {name}"
+                    )
+
+                submit_next()
+
+            if not completed:
+                continue
+
+        if pending:
+            print(
+                f"[!] {len(pending)} unfinished tasks. "
+                f"Cancelled before execution: {cancelled}."
+            )
+
+    # --------------------------------------------------------
+    # 4. Categorize results
+    # --------------------------------------------------------
+
+    gemini_ok = [
+        r for r in results
+        if r.get("gemini") and
+        r.get("quality_ok") and
+        r.get("status") == "PASS_GEMINI"
+    ]
+
+    iran_ok = [
+        r for r in results
+        if r.get("loc") == "IR" and
+        r.get("alive") and
+        r.get("quality_ok") and
+        r.get("status") == "PASS_IRAN"
+    ]
+
+    alive_only = [
+        r for r in results
+        if r.get("alive") and
+        not r.get("gemini") and
+        r.get("loc") in cfg["allowed_countries"] and
+        r.get("loc") != "IR" and
+        r.get("quality_ok")
+    ]
+
+    gemini_ok = rank_results(gemini_ok)
+    iran_ok = rank_results(iran_ok)
+    alive_only = rank_results(alive_only)
+
+    # --------------------------------------------------------
+    # 5. GreyNoise
+    # --------------------------------------------------------
+
     gn_excluded = []
-    if gn_enabled and gn_blocked:
-        candidates = gemini_ok + iran_ok + (alive_only if include_alive else [])
+
+    if cfg["greynoise_filter"]:
+        candidates = (
+            gemini_ok +
+            iran_ok +
+            (
+                alive_only
+                if cfg["include_alive_no_gemini"]
+                else []
+            )
+        )
+
         if candidates:
-            print()
-            print(f"[*] Checking GreyNoise threat intelligence for {len(candidates)} candidates "
-                  f"(blocking: {', '.join(sorted(gn_blocked))})...")
-            _, gn_excluded = filter_candidates_by_greynoise(candidates, gn_blocked)
-            if gn_excluded:
-                excluded_ids = {id(r) for r in gn_excluded}
-                gemini_ok = [r for r in gemini_ok if id(r) not in excluded_ids]
-                iran_ok = [r for r in iran_ok if id(r) not in excluded_ids]
-                alive_only = [r for r in alive_only if id(r) not in excluded_ids]
-                print(f"[-] GreyNoise excluded {len(gn_excluded)} configs (suspicious/malicious scanner noise):")
-                for ex in gn_excluded:
-                    ip_disp = ex.get("greynoise_ip") or ex.get("ip") or "unknown"
-                    print(f"    - [{ex.get('greynoise_class', '').upper()}] {ip_disp:15} | {ex.get('loc', '??')} | {ex.get('name', '')}")
-            else:
-                print("[+] All sub candidates passed GreyNoise threat check!")
+            print(
+                f"[*] GreyNoise checking "
+                f"{len(candidates)} candidates..."
+            )
+
+            kept, gn_excluded = filter_greynoise(
+                candidates,
+                cfg["greynoise_block_classifications"]
+            )
+
+            excluded_ids = {
+                id(item) for item in gn_excluded
+            }
+
+            gemini_ok = [
+                r for r in gemini_ok
+                if id(r) not in excluded_ids
+            ]
+
+            iran_ok = [
+                r for r in iran_ok
+                if id(r) not in excluded_ids
+            ]
+
+            alive_only = [
+                r for r in alive_only
+                if id(r) not in excluded_ids
+            ]
+
+    # --------------------------------------------------------
+    # 6. Final subscription
+    # --------------------------------------------------------
 
     final_links = []
-    for r in gemini_ok:
-        final_links.append(rename_link(r["raw"], build_prefix(r["loc"], True)
-                                       + strip_old_prefix(r["name"])))
-    for r in iran_ok:
-        final_links.append(rename_link(r["raw"], build_prefix(r["loc"], False)
-                                       + strip_old_prefix(r["name"])))
-    if include_alive:
-        for r in alive_only:
-            final_links.append(rename_link(r["raw"], build_prefix(r["loc"], False)
-                                           + strip_old_prefix(r["name"])))
 
-    # per-sub stats
-    by_sub = {st["url"]: st for st in sub_stats}
-    for r in results:
-        st = by_sub.get(r.get("sub"))
+    for result in gemini_ok:
+        name = (
+            build_prefix(result["loc"], True) +
+            strip_old_prefix(result["name"])
+        )
+
+        final_links.append(
+            rename_link(result["raw"], name)
+        )
+
+    # Iran nodes are always included independently of
+    # include_alive_no_gemini.
+    for result in iran_ok:
+        name = (
+            build_prefix("IR", False) +
+            strip_old_prefix(result["name"])
+        )
+
+        final_links.append(
+            rename_link(result["raw"], name)
+        )
+
+    if cfg["include_alive_no_gemini"]:
+        for result in alive_only:
+            name = (
+                build_prefix(result["loc"], False) +
+                strip_old_prefix(result["name"])
+            )
+
+            final_links.append(
+                rename_link(result["raw"], name)
+            )
+
+    # --------------------------------------------------------
+    # 7. Statistics
+    # --------------------------------------------------------
+
+    by_sub = {
+        st["url"]: st for st in sub_stats
+    }
+
+    for result in results:
+        st = by_sub.get(result.get("sub"))
+
         if not st:
             continue
-        if r["alive"]:
-            st["alive"] += 1
-            if r["gemini"]:
-                st["gemini"] += 1
 
-    print()
-    print("=" * 80)
-    print("  PER-SUBSCRIPTION PERFORMANCE REPORT")
-    print("=" * 80)
-    alive_count = sum(1 for r in results if r["alive"])
-    allowed_alive = [r for r in results if r["alive"] and r["loc"] in allowed]
-    raw_gemini = sum(1 for r in results if r["gemini"])
-    foreign = alive_count - len(allowed_alive)
-    blocked = len(allowed_alive) - raw_gemini
-    qf = Counter(r["q_fail"] for r in results
-                 if r["alive"] and r["loc"] in allowed and r["q_fail"])
-    print(f"  tested={len(results)}  alive={alive_count}  "
-          f"(allowed countries: {len(allowed_alive)}, other: {foreign} skipped)")
-    print(f"  gemini_ok={raw_gemini}/{len(allowed_alive)}  "
-          f"({blocked} gemini-blocked)")
-    if qf:
-        print("  quality rejects: " + "  ".join(
-            f"{k}:{v}" for k, v in qf.most_common()))
-    if gn_excluded:
-        print(f"  greynoise rejects: {len(gn_excluded)} (suspicious/malicious scanner noise)")
-    print(f"  IN SUB: {len(final_links)} = {len(gemini_ok)} with \u264aGemini"
-          + (f" + {len(iran_ok)} Iran (IR\U0001f1ee\U0001f1f7 domestic)" if iran_ok else "")
-          + (f" + {len(alive_only)} alive-only" if include_alive else
-             (f"  (+{len(alive_only)} alive-only excluded: "
-              f"include_alive_no_gemini=false)" if alive_only else "")))
+        if result.get("alive"):
+            st["alive"] += 1
+
+        if result.get("gemini"):
+            st["gemini"] += 1
+
+    alive_count = sum(
+        1 for r in results if r.get("alive")
+    )
+
+    raw_gemini = sum(
+        1 for r in results if r.get("gemini")
+    )
+
+    quality_rejects = sum(
+        1 for r in results
+        if r.get("alive") and not r.get("quality_ok")
+    )
+
+    valid_latency = [
+        r for r in results
+        if r.get("median", 0) > 0
+    ]
+
     summary = {
         "tested": len(results),
         "alive": alive_count,
-        "allowed_alive": len(allowed_alive),
-        "foreign_alive": foreign,
         "raw_gemini": raw_gemini,
-        "blocked": blocked,
-        "qf": dict(qf),
+        "quality_rejects": quality_rejects,
         "gn_excluded": len(gn_excluded),
-        "gemini_in_sub": len(gemini_ok),
-        "iran_in_sub": len(iran_ok),
-        "alive_in_sub": len(alive_only) if include_alive else 0,
-        "alive_excluded": 0 if include_alive else len(alive_only),
         "in_sub": len(final_links),
-        "no_fp": total_no_fp,
+        "median_ping": round(
+            statistics.median(
+                [r["median"] for r in valid_latency]
+            ), 2
+        ) if valid_latency else 0,
+        "median_p95": round(
+            statistics.median(
+                [r["p95"] for r in valid_latency]
+            ), 2
+        ) if valid_latency else 0,
+        "median_jitter": round(
+            statistics.median(
+                [r["jitter"] for r in valid_latency]
+            ), 2
+        ) if valid_latency else 0
     }
-    print(f"  {'#':<3} {'subscription':<42} {'fetched':>7} {'unique':>7} "
-          f"{'alive':>6} {'gemini':>6}")
-    print("  " + "-" * 78)
-    for i, st in enumerate(sub_stats, 1):
-        print(f"  {i:<3} {sub_short_name(st['url']):<42} {st['fetched']:>7} "
-              f"{st['unique']:>7} {st['alive']:>6} {st['gemini']:>6}")
-    tot = {k: sum(s[k] for s in sub_stats)
-           for k in ("fetched", "unique", "alive", "gemini")}
-    print("  " + "-" * 78)
-    print(f"  {'ALL':<3} {'OVERALL TOTALS':<42} {tot['fetched']:>7} "
-          f"{tot['unique']:>7} {tot['alive']:>6} {tot['gemini']:>6}")
-    cc = Counter(r["loc"] for r in gemini_ok)
-    if cc:
-        print("  Gemini-OK by country: " + "  ".join(
-            f"{c}:{n}" for c, n in cc.most_common()))
 
-    # 5. write outputs (UTF-8, no BOM, LF)
-    if final_links:
-        plain = os.path.abspath(f"{args.out_prefix}-plain.txt")
-        b64_file = os.path.abspath(f"{args.out_prefix}.txt")
-        with open(plain, "w", encoding="utf-8", newline="\n") as f:
-            f.write("\n".join(final_links) + "\n")
-        blob = base64.b64encode("\n".join(final_links).encode("utf-8")).decode()
-        with open(b64_file, "w", encoding="utf-8", newline="\n") as f:
-            f.write(blob + "\n")
-        print()
-        print(f"[+] wrote {len(final_links)} configs:")
-        print(f"    {b64_file}")
-        print(f"    {plain}")
-        report_path = os.path.abspath("REPORT.md")
-        write_report(report_path, sub_stats, summary, gemini_ok,
-                     started, args.out_prefix)
-        print(f"    {report_path}")
-        if git_commit_outputs(args.out_prefix):
-            print("[+] outputs committed to the repository")
-        repo = os.environ.get("GITHUB_REPOSITORY")
-        if repo:
-            print(f"    sub link: https://raw.githubusercontent.com/{repo}/main/{args.out_prefix}.txt")
-            print(f"    jsDelivr: https://cdn.jsdelivr.net/gh/{repo}@main/{args.out_prefix}.txt")
-        print(f"[*] total runtime: {int((time.time() - started) / 60)} min")
-        sys.exit(0)
+    # --------------------------------------------------------
+    # 8. Console report
+    # --------------------------------------------------------
 
-    print(f"[!] zero configs passed — keeping previous sub "
-          f"(no output written). runtime: {int((time.time() - started) / 60)} min")
-    sys.exit(3)
+    print()
+    print("=" * 75)
+    print("FINAL REPORT")
+    print("=" * 75)
+
+    print(f"Tested: {summary['tested']}")
+    print(f"Alive: {summary['alive']}")
+    print(f"Gemini OK: {summary['raw_gemini']}")
+    print(f"Quality rejects: {quality_rejects}")
+    print(f"GreyNoise excluded: {len(gn_excluded)}")
+
+    print(
+        f"Median ping: {summary['median_ping']} ms"
+    )
+
+    print(
+        f"Median P95: {summary['median_p95']} ms"
+    )
+
+    print(
+        f"Median jitter: {summary['median_jitter']} ms"
+    )
+
+    print()
+    print(
+        f"FINAL SUBSCRIPTION: {len(final_links)}"
+    )
+
+    print(
+        f"Gemini: {len(gemini_ok)} | "
+        f"Iran: {len(iran_ok)} | "
+        f"Alive-only: {len(alive_only) if cfg['include_alive_no_gemini'] else 0}"
+    )
+
+    print()
+    print("TOP GEMINI NODES")
+    print("-" * 75)
+
+    for index, result in enumerate(gemini_ok[:20], 1):
+        print(
+            f"{index:>2}. {result['loc']} "
+            f"Score={result['quality_score']:>5} "
+            f"Median={result['median']:>7} "
+            f"P95={result['p95']:>7} "
+            f"Jitter={result['jitter']:>7} "
+            f"{result['name'][:25]}"
+        )
+
+    # --------------------------------------------------------
+    # 9. Output
+    # --------------------------------------------------------
+
+    if not final_links:
+        print(
+            "[!] Zero configs passed. "
+            "Previous subscription was not overwritten."
+        )
+
+        sys.exit(3)
+
+    plain_file = os.path.abspath(
+        f"{args.out_prefix}-plain.txt"
+    )
+
+    b64_file = os.path.abspath(
+        f"{args.out_prefix}.txt"
+    )
+
+    with open(
+        plain_file, "w", encoding="utf-8", newline="\n"
+    ) as f:
+        f.write("\n".join(final_links) + "\n")
+
+    blob = base64.b64encode(
+        "\n".join(final_links).encode("utf-8")
+    ).decode()
+
+    with open(
+        b64_file, "w", encoding="utf-8", newline="\n"
+    ) as f:
+        f.write(blob + "\n")
+
+    report_path = os.path.abspath("REPORT.md")
+
+    write_report(
+        report_path,
+        sub_stats,
+        summary,
+        gemini_ok,
+        started,
+        args.out_prefix
+    )
+
+    print()
+    print("[+] Output files written:")
+    print(f"    {b64_file}")
+    print(f"    {plain_file}")
+    print(f"    {report_path}")
+
+    repo = os.environ.get("GITHUB_REPOSITORY")
+
+    if repo:
+        print(
+            f"Subscription: https://raw.githubusercontent.com/"
+            f"{repo}/main/{args.out_prefix}.txt"
+        )
+
+        print(
+            f"jsDelivr: https://cdn.jsdelivr.net/gh/"
+            f"{repo}@main/{args.out_prefix}.txt"
+        )
+
+    print()
+    print(
+        f"Total runtime: "
+        f"{(time.time()-started)/60:.1f} minutes"
+    )
 
 
 if __name__ == "__main__":
