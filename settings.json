@@ -68,6 +68,8 @@
     "https://raw.githubusercontent.com/Mosifree/-FREE2CONFIG/refs/heads/main/Reality",
     "https://radarhub.top/by-protocol/vless.txt", 
     "https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt",
-    "https://raw.githubusercontent.com/mheidari98/.proxy/main/vless"
+    "https://raw.githubusercontent.com/mheidari98/.proxy/main/vless",
+    "https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
+    "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/subs/vless.txt"
   ]
 }
