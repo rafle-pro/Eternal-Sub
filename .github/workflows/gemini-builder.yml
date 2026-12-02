@@ -4,12 +4,15 @@ name: Gemini Sub Builder (Github-Gemini)
 on:
   schedule:
     - cron: "20 0,6,12,18 * * *"
+
   workflow_dispatch:
+
   push:
     branches: [main]
     paths:
       - "tester.py"
       - "settings.json"
+      - "_unit_test.py"
       - ".github/workflows/gemini-builder.yml"
 
 permissions:
@@ -23,6 +26,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 110
+
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -32,34 +36,54 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Xray Core (latest)
+      - name: Validate Python Syntax
+        run: |
+          python -m py_compile tester.py
+          python -m py_compile _unit_test.py
+
+      - name: Run Unit Tests
+        run: python _unit_test.py
+
+      - name: Install Xray Core
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download --repo XTLS/Xray-core -p "Xray-linux-64.zip" -D /tmp --clobber
           VER=$(gh release view --repo XTLS/Xray-core --json tagName -q .tagName)
+
           echo "XRAY_VERSION=$VER" >> "$GITHUB_ENV"
-          echo "xray version: $VER"
+          echo "Installing Xray version: $VER"
+
+          gh release download "$VER" \
+            --repo XTLS/Xray-core \
+            -p "Xray-linux-64.zip" \
+            -D /tmp \
+            --clobber
+
           unzip -o /tmp/Xray-linux-64.zip xray -d ./bin
           chmod +x ./bin/xray
+
           ./bin/xray version
 
       - name: Run Tester
-        run: python tester.py --settings settings.json --xray ./bin/xray --out-prefix Github-Gemini
+        run: |
+          python tester.py \
+            --settings settings.json \
+            --xray ./bin/xray \
+            --out-prefix Github-Gemini
 
-      # Runs only if the tester succeeded (exit 0).
-      # If the tester found nothing (exit 3) this step is skipped
-      # and the previous subscription file stays untouched.
-      - name: Commit new subscription
+      - name: Commit New Subscription
         if: success()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add Github-Gemini.txt Github-Gemini-plain.txt REPORT.md
+
           if git diff --cached --quiet; then
-            echo "No changes - sub identical to previous run."
+            echo "No changes - subscription identical to previous run."
           else
             git commit -m "[skip ci] update Github-Gemini sub (xray ${XRAY_VERSION}, $(date -u '+%Y-%m-%d %H:%M') UTC)"
-            git pull --rebase --autostash origin main || true
+
+            git pull --rebase --autostash origin main
             git push origin HEAD:main
           fi
