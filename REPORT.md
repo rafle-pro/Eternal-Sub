@@ -1,135 +1,204 @@
 # Github-Gemini — Build Report (v2.3)
 
-- **Run:** https://github.com/rafle-pro/Eternal-Sub/actions/runs/49858446042
-- **Date UTC:** 2026-12-16 17:33
-- **Duration:** 9.93 min
-- **Runtime Budget:** 9.93 / 90.0 min (11.0%) — WITHIN BUDGET
+- **Run:** https://github.com/rafle-pro/Eternal-Sub/actions/runs/49939991477
+- **Date UTC:** 2026-12-17 00:28
+- **Duration:** 9.51 min
+- **Runtime Budget:** 9.51 / 90.0 min (10.6%) — WITHIN BUDGET
 
 ## Funnel
 
-- Pre-filtered: unsupported=378, ws_non_443=1013
-- TCP precheck: dropped=658 (reachable endpoints: 3178/3637 in 12.99s)
-- Tested: 4828
-- Alive: 331
-- Allowed country: 240
+- Pre-filtered: unsupported=373, ws_non_443=908
+- TCP precheck: dropped=630 (reachable endpoints: 2945/3454 in 11.78s)
+- Tested: 4410
+- Alive: 646
+- Allowed country: 521
 - Iran alive: 0
-- Gemini pass: 58
-- Quality fail: 14 (dl=4, jitter=7, ka=1, up=2)
-- Sustained fail: 3 (drop=3)
-- Low score reject: 6
-- Egress IP dedup: 2
+- Gemini pass: 205
+- Quality fail: 70 (dl=4, jitter=17, ka=45, up=4)
+- Sustained fail: 5 (drop=5)
+- Low score reject: 15
+- Egress IP dedup: 14
 - GreyNoise reject: 1
-- Timeouts: 1649 (ping=1642, xray_port=0, gemini=7, in-flight=0)
-- Xray config errors: 79 | Ping conn errors: 2699
+- Timeouts: 1142 (ping=1136, xray_port=0, gemini=6, in-flight=0)
+- Xray config errors: 79 | Ping conn errors: 2477
 - Cancelled: 0 (unsubmitted after deadline: 0)
-- Final subscription: 32 (Gemini: 32, Iran: 0, Alive-only: 0)
+- Final subscription: 100 (Gemini: 100, Iran: 0, Alive-only: 0)
 
 ## Latency and stability
 
-- Median ping: 948.82 ms
-- Median P95: 1316.69 ms
-- Median jitter: 151.11 ms
-- Mean probe success rate: 81.1%
-- Mean Gemini quality score: 65.48
+- Median ping: 745.31 ms
+- Median P95: 886.63 ms
+- Median jitter: 79.57 ms
+- Mean probe success rate: 90.2%
+- Mean Gemini quality score: 57.98
 
 ## Failure and status breakdown
 
 | Status | Count |
 |---|---:|
-| PING_CONN_ERROR | 2699 |
-| PING_TIMEOUT | 1642 |
-| GEMINI_BLOCKED | 170 |
-| OTHER_COUNTRY | 91 |
+| PING_CONN_ERROR | 2477 |
+| PING_TIMEOUT | 1136 |
+| GEMINI_BLOCKED | 301 |
+| PASS_GEMINI | 130 |
+| OTHER_COUNTRY | 125 |
 | XRAY_CONFIG_ERROR | 79 |
-| HIGH_JITTER | 77 |
-| PASS_GEMINI | 41 |
-| GEMINI_QFAIL | 14 |
-| GEMINI_TIMEOUT | 7 |
-| GEMINI_NET_ERR_35 | 5 |
-| GEMINI_SUSTAIN_FAIL | 3 |
+| HIGH_JITTER | 72 |
+| GEMINI_QFAIL | 70 |
+| GEMINI_NET_ERR_35 | 9 |
+| GEMINI_TIMEOUT | 6 |
+| GEMINI_SUSTAIN_FAIL | 5 |
 
 ## Top Xray startup errors
 
 | Error | Count |
 |---|---:|
-| Failed to start: main: failed to load config files: > infra/conf: failed to build outbound config with tag proxy > infra/conf: failed to bui | 72 |
-| Failed to start: main: failed to load config files: > infra/conf: failed to build outbound config with tag proxy > infra/conf: vless without | 6 |
-| common/errors: The feature WebSocket transport (with ALPN http/1.1, etc.) is deprecated, not recommended for using and might be removed. Ple | 1 |
+| Failed to start: main: failed to load config files: > infra/conf: failed to build outbound config with tag proxy > infra/conf: failed to bui | 69 |
+| Failed to start: main: failed to load config files: > infra/conf: failed to build outbound config with tag proxy > infra/conf: vless without | 7 |
+| common/errors: The feature WebSocket transport (with ALPN http/1.1, etc.) is deprecated, not recommended for using and might be removed. Ple | 3 |
 
 ## Final subscription profile breakdown
 
 | Protocol | Security | Network | Port | Count |
 |---|---|---|---|---:|
-| vless | reality | tcp | 443 | 16 |
-| vless | reality | tcp | other | 6 |
+| vless | tls | ws | 443 | 50 |
+| vless | reality | tcp | 443 | 28 |
+| vless | reality | tcp | other | 14 |
 | vless | reality | xhttp | other | 3 |
-| vless | tls | ws | 443 | 2 |
-| vmess | tls | tcp | other | 2 |
-| trojan | tls | tcp | 443 | 1 |
-| vless | tls | xhttp | 443 | 1 |
 | vless | tls | xhttp | other | 1 |
+| vless | tls | tcp | 443 | 1 |
+| vless | reality | grpc | 443 | 1 |
+| vless | tls | grpc | 443 | 1 |
+| vless | tls | httpupgrade | 443 | 1 |
 
 ## Gemini nodes ranking
 
 | Rank | Country | Score | Ping | Median | P95 | Jitter | Success |
 |---:|---|---:|---:|---:|---:|---:|---:|
-| 1 | US | 92.12 | 55.13 | 55.13 | 66.21 | 11.08 | 100% |
-| 2 | US | 90.14 | 94.53 | 94.53 | 98.47 | 3.94 | 100% |
-| 3 | US | 85.63 | 151.17 | 151.17 | 156.41 | 5.24 | 100% |
-| 4 | US | 80.53 | 215.15 | 215.15 | 225.82 | 10.68 | 100% |
-| 5 | US | 80.14 | 78.63 | 78.63 | 176.74 | 98.11 | 100% |
-| 6 | US | 76.78 | 109.83 | 109.83 | 222.21 | 112.39 | 100% |
-| 7 | US | 70.79 | 323.63 | 323.63 | 363.31 | 39.67 | 100% |
-| 8 | GB | 68.06 | 530.35 | 530.35 | 537.35 | 7.0 | 100% |
-| 9 | GB | 68.00 | 566.27 | 566.27 | 568.2 | 1.93 | 100% |
-| 10 | GB | 67.79 | 566.63 | 566.63 | 569.52 | 2.89 | 100% |
-| 11 | NL | 67.07 | 560.83 | 560.83 | 568.37 | 7.54 | 100% |
-| 12 | FR | 66.43 | 602.06 | 602.06 | 606.96 | 4.9 | 100% |
-| 13 | DE | 66.04 | 606.56 | 606.56 | 612.88 | 6.31 | 100% |
-| 14 | FR | 65.44 | 569.69 | 569.69 | 585.26 | 15.57 | 100% |
-| 15 | DE | 65.36 | 630.7 | 630.7 | 637.31 | 6.61 | 100% |
-| 16 | NL | 63.99 | 588.25 | 588.25 | 610.03 | 21.78 | 100% |
-| 17 | SG | 63.49 | 716.52 | 716.52 | 722.29 | 5.77 | 100% |
-| 18 | FR | 63.47 | 616.87 | 616.87 | 637.02 | 20.16 | 100% |
-| 19 | DE | 63.10 | 633.29 | 633.29 | 653.12 | 19.83 | 100% |
-| 20 | US | 62.85 | 385.5 | 385.5 | 490.37 | 104.86 | 100% |
-| 21 | DE | 62.53 | 661.52 | 661.52 | 680.58 | 19.06 | 100% |
-| 22 | DE | 62.31 | 646.13 | 646.13 | 669.24 | 23.11 | 100% |
-| 23 | NL | 62.01 | 727.85 | 727.85 | 740.6 | 12.75 | 100% |
-| 24 | TR | 61.14 | 722.89 | 722.89 | 741.85 | 18.95 | 100% |
-| 25 | SG | 59.11 | 881.48 | 881.48 | 893.67 | 12.18 | 100% |
-| 26 | SG | 56.51 | 807.41 | 807.41 | 849.34 | 41.93 | 100% |
-| 27 | FI | 56.01 | 661.63 | 661.63 | 745.83 | 84.2 | 100% |
-| 28 | FR | 54.72 | 556.49 | 556.49 | 718.96 | 162.47 | 100% |
-| 29 | DE | 51.02 | 687.88 | 687.88 | 866.28 | 178.4 | 100% |
-| 30 | DE | 50.49 | 623.7 | 623.7 | 872.46 | 248.76 | 100% |
-| 31 | FI | 46.71 | 1118.39 | 1118.39 | 1229.01 | 110.62 | 100% |
-| 32 | DE | 45.68 | 822.42 | 822.42 | 1113.93 | 291.51 | 100% |
+| 1 | US | 87.00 | 141.68 | 141.68 | 143.55 | 1.87 | 100% |
+| 2 | US | 86.28 | 135.42 | 135.42 | 142.96 | 7.54 | 100% |
+| 3 | US | 78.00 | 281.75 | 281.75 | 286.92 | 5.17 | 100% |
+| 4 | US | 77.47 | 127.68 | 127.68 | 212.12 | 84.44 | 100% |
+| 5 | US | 75.46 | 326.41 | 326.41 | 333.82 | 7.42 | 100% |
+| 6 | US | 70.49 | 360.81 | 360.81 | 390.22 | 29.42 | 100% |
+| 7 | US | 67.33 | 318.26 | 318.26 | 397.17 | 78.91 | 100% |
+| 8 | DE | 66.83 | 600.0 | 600.0 | 603.15 | 3.14 | 100% |
+| 9 | GB | 66.10 | 627.92 | 627.92 | 631.04 | 3.12 | 100% |
+| 10 | GB | 65.89 | 601.33 | 601.33 | 609.21 | 7.88 | 100% |
+| 11 | NL | 65.32 | 603.18 | 603.18 | 614.01 | 10.84 | 100% |
+| 12 | NL | 64.89 | 581.27 | 581.27 | 598.29 | 17.02 | 100% |
+| 13 | DE | 64.66 | 640.82 | 640.82 | 649.9 | 9.09 | 100% |
+| 14 | DE | 64.57 | 707.91 | 707.91 | 709.13 | 1.22 | 100% |
+| 15 | DE | 63.59 | 702.06 | 702.06 | 709.04 | 6.98 | 100% |
+| 16 | FR | 63.57 | 698.64 | 698.64 | 706.14 | 7.5 | 100% |
+| 17 | DE | 63.55 | 663.38 | 663.38 | 675.72 | 12.34 | 100% |
+| 18 | DE | 63.42 | 676.41 | 676.41 | 687.68 | 11.28 | 100% |
+| 19 | NL | 63.11 | 730.05 | 730.05 | 736.28 | 6.23 | 100% |
+| 20 | NL | 62.91 | 728.14 | 728.14 | 735.66 | 7.51 | 100% |
+| 21 | DE | 62.63 | 702.44 | 702.44 | 714.85 | 12.41 | 100% |
+| 22 | DE | 62.01 | 657.2 | 657.2 | 680.5 | 23.3 | 100% |
+| 23 | DE | 61.87 | 659.06 | 659.06 | 683.04 | 23.98 | 100% |
+| 24 | US | 61.86 | 314.05 | 314.05 | 502.53 | 188.48 | 100% |
+| 25 | NL | 61.83 | 713.93 | 713.93 | 729.65 | 15.72 | 100% |
+| 26 | SG | 61.74 | 723.27 | 723.27 | 738.32 | 15.04 | 100% |
+| 27 | FI | 61.68 | 712.42 | 712.42 | 729.36 | 16.94 | 100% |
+| 28 | DE | 61.51 | 672.01 | 672.01 | 696.36 | 24.36 | 100% |
+| 29 | DE | 61.22 | 712.52 | 712.52 | 732.47 | 19.94 | 100% |
+| 30 | DE | 60.97 | 696.82 | 696.82 | 720.94 | 24.12 | 100% |
+| 31 | FR | 60.96 | 654.76 | 654.76 | 686.46 | 31.7 | 100% |
+| 32 | DE | 60.84 | 677.32 | 677.32 | 705.81 | 28.48 | 100% |
+| 33 | NL | 60.81 | 717.71 | 717.71 | 739.69 | 21.99 | 100% |
+| 34 | FR | 60.50 | 655.94 | 655.94 | 691.24 | 35.3 | 100% |
+| 35 | DE | 60.25 | 734.62 | 734.62 | 757.98 | 23.36 | 100% |
+| 36 | DE | 60.17 | 727.91 | 727.91 | 752.86 | 24.96 | 100% |
+| 37 | SG | 60.06 | 821.41 | 821.41 | 834.5 | 13.08 | 100% |
+| 38 | FR | 59.87 | 642.57 | 642.57 | 686.35 | 43.78 | 100% |
+| 39 | DE | 59.83 | 670.24 | 670.24 | 708.36 | 38.12 | 100% |
+| 40 | DE | 59.58 | 727.6 | 727.6 | 757.13 | 29.53 | 100% |
+| 41 | DE | 59.24 | 766.21 | 766.21 | 792.16 | 25.95 | 100% |
+| 42 | DE | 59.13 | 700.34 | 700.34 | 738.61 | 38.27 | 100% |
+| 43 | DE | 59.03 | 706.22 | 706.22 | 744.19 | 37.97 | 100% |
+| 44 | DE | 59.01 | 788.31 | 788.31 | 812.7 | 24.38 | 100% |
+| 45 | DE | 58.85 | 707.32 | 707.32 | 746.66 | 39.33 | 100% |
+| 46 | US | 58.81 | 296.6 | 296.6 | 625.22 | 328.62 | 100% |
+| 47 | DE | 58.66 | 732.04 | 732.04 | 768.31 | 36.28 | 100% |
+| 48 | DE | 58.53 | 694.42 | 694.42 | 739.45 | 45.03 | 100% |
+| 49 | DE | 58.14 | 659.74 | 659.74 | 717.05 | 57.32 | 100% |
+| 50 | NL | 57.83 | 850.82 | 850.82 | 875.19 | 24.37 | 100% |
+| 51 | AU | 57.47 | 919.56 | 919.56 | 938.11 | 18.55 | 100% |
+| 52 | DE | 57.29 | 758.67 | 758.67 | 802.32 | 43.66 | 100% |
+| 53 | DE | 57.03 | 740.57 | 740.57 | 790.61 | 50.04 | 100% |
+| 54 | DE | 56.98 | 296.18 | 296.18 | 727.37 | 431.18 | 100% |
+| 55 | DE | 56.81 | 710.69 | 710.69 | 769.97 | 59.29 | 100% |
+| 56 | DE | 56.54 | 683.87 | 683.87 | 753.74 | 69.87 | 100% |
+| 57 | DE | 56.52 | 745.91 | 745.91 | 800.17 | 54.26 | 100% |
+| 58 | DE | 55.99 | 692.88 | 692.88 | 767.33 | 74.46 | 100% |
+| 59 | FR | 55.96 | 334.53 | 334.53 | 736.84 | 402.3 | 100% |
+| 60 | US | 55.31 | 340.3 | 340.3 | 770.35 | 430.06 | 100% |
+| 61 | DE | 55.20 | 696.57 | 696.57 | 781.09 | 84.51 | 100% |
+| 62 | DE | 55.19 | 736.55 | 736.55 | 809.21 | 72.66 | 100% |
+| 63 | DE | 54.32 | 730.9 | 730.9 | 817.61 | 86.71 | 100% |
+| 64 | US | 54.30 | 455.84 | 455.84 | 731.94 | 276.11 | 100% |
+| 65 | DE | 54.28 | 725.87 | 725.87 | 814.91 | 89.05 | 100% |
+| 66 | DE | 54.24 | 678.35 | 678.35 | 785.45 | 107.1 | 100% |
+| 67 | FI | 54.01 | 752.71 | 752.71 | 837.31 | 84.61 | 100% |
+| 68 | DE | 53.96 | 700.52 | 700.52 | 803.98 | 103.46 | 100% |
+| 69 | US | 53.60 | 409.74 | 409.74 | 797.71 | 387.97 | 100% |
+| 70 | DE | 53.50 | 693.89 | 693.89 | 808.6 | 114.71 | 100% |
+| 71 | DE | 53.36 | 689.56 | 689.56 | 808.98 | 119.43 | 100% |
+| 72 | DE | 53.26 | 874.37 | 874.37 | 938.22 | 63.85 | 100% |
+| 73 | DE | 52.77 | 706.38 | 706.38 | 830.51 | 124.12 | 100% |
+| 74 | FI | 52.72 | 882.78 | 882.78 | 951.74 | 68.97 | 100% |
+| 75 | DE | 52.24 | 663.86 | 663.86 | 822.49 | 158.63 | 100% |
+| 76 | DE | 52.09 | 699.04 | 699.04 | 842.06 | 143.02 | 100% |
+| 77 | NL | 52.05 | 895.61 | 895.61 | 970.61 | 75.0 | 100% |
+| 78 | DE | 51.67 | 685.72 | 685.72 | 846.86 | 161.14 | 100% |
+| 79 | DE | 51.62 | 693.09 | 693.09 | 851.36 | 158.27 | 100% |
+| 80 | SG | 51.24 | 1059.79 | 1059.79 | 1114.06 | 54.27 | 100% |
+| 81 | DE | 51.07 | 717.63 | 717.63 | 876.67 | 159.04 | 100% |
+| 82 | DE | 51.06 | 693.16 | 693.16 | 867.04 | 173.88 | 100% |
+| 83 | GB | 50.97 | 681.19 | 681.19 | 865.53 | 184.34 | 100% |
+| 84 | DE | 50.89 | 773.69 | 773.69 | 909.44 | 135.75 | 100% |
+| 85 | CH | 50.76 | 625.68 | 625.68 | 861.35 | 235.67 | 100% |
+| 86 | GB | 50.16 | 691.53 | 691.53 | 895.35 | 203.83 | 100% |
+| 87 | NL | 50.04 | 751.64 | 751.64 | 920.54 | 168.9 | 100% |
+| 88 | DE | 49.98 | 813.01 | 813.01 | 952.96 | 139.95 | 100% |
+| 89 | US | 49.93 | 481.28 | 481.28 | 982.49 | 501.21 | 100% |
+| 90 | SG | 49.53 | 1163.26 | 1163.26 | 1221.79 | 58.53 | 100% |
+| 91 | US | 49.15 | 439.12 | 439.12 | 862.47 | 423.35 | 80% |
+| 92 | DE | 49.05 | 745.19 | 745.19 | 950.14 | 204.95 | 100% |
+| 93 | NL | 48.86 | 736.93 | 736.93 | 954.84 | 217.91 | 100% |
+| 94 | DE | 48.64 | 720.49 | 720.49 | 863.57 | 143.08 | 80% |
+| 95 | DE | 48.26 | 724.52 | 724.52 | 977.3 | 252.77 | 100% |
+| 96 | DE | 47.21 | 744.82 | 744.82 | 1028.75 | 283.93 | 100% |
+| 97 | CA | 46.15 | 912.96 | 912.96 | 1117.45 | 204.49 | 100% |
+| 98 | DE | 45.91 | 691.39 | 691.39 | 1126.4 | 435.01 | 100% |
+| 99 | NL | 45.59 | 679.06 | 679.06 | 1161.96 | 482.9 | 100% |
+| 100 | SG | 45.32 | 799.95 | 799.95 | 1134.61 | 334.66 | 100% |
 
 ## Per-subscription statistics
 
 | Subscription | Fetched | Unique | Alive | Gemini | Final | Rate | Status |
 |---|---:|---:|---:|---:|---:|---:|---|
-| pourih/verified.txt | 133 | 29 | 15 | 3 | 1 | 3.4% | OK |
-| miladtahanian/sub.txt | 190 | 87 | 14 | 1 | 1 | 1.1% | OK |
-| R3ZARAHIMI/Original-Configs.txt | 134 | 49 | 15 | 5 | 2 | 4.1% | OK |
-| roosterkid/V2RAY_RAW.txt | 38 | 5 | 1 | 0 | 0 | 0.0% | OK |
-| MahanKenway/vless.txt | 135 | 63 | 2 | 1 | 0 | 0.0% | OK |
-| luckylukam/configs_tested.txt | 125 | 64 | 0 | 0 | 0 | 0.0% | OK |
-| iampedii/base64.txt | 179 | 20 | 16 | 5 | 3 | 15.0% | OK |
-| Au1rxx/v2ray-base64.txt | 1654 | 119 | 50 | 8 | 7 | 5.9% | OK |
-| 0xRadikal/configs.txt | 774 | 73 | 37 | 5 | 1 | 1.4% | OK |
-| cdn.jsdelivr.net/configs_base64.txt | 6456 | 541 | 10 | 1 | 1 | 0.2% | OK |
-| F0rc3Run/proxies.txt | 175 | 0 | 0 | 0 | 0 | 0.0% | OK |
-| ermaozi/v2ray.txt | 212 | 57 | 0 | 0 | 0 | 0.0% | OK |
-| ninjastrikers/all.txt | 2224 | 295 | 12 | 1 | 0 | 0.0% | OK |
-| Farid-Karimi/mixed_iran.txt | 584 | 109 | 17 | 1 | 0 | 0.0% | OK |
-| liketolivefree/sub.txt | 270 | 91 | 9 | 1 | 1 | 1.1% | OK |
-| barry-far/Sub4.txt | 31 | 8 | 0 | 0 | 0 | 0.0% | OK |
-| 10ium/merged_base64 | 1545 | 558 | 1 | 1 | 0 | 0.0% | OK |
-| radarhub.top/vless.txt | 563 | 214 | 22 | 2 | 1 | 0.5% | OK |
-| mheidari98/vless | 8750 | 4495 | 110 | 23 | 14 | 0.3% | OK |
-| mehrtat/vless.txt | 47 | 0 | 0 | 0 | 0 | 0.0% | OK |
+| pourih/verified.txt | 151 | 34 | 16 | 1 | 0 | 0.0% | OK |
+| miladtahanian/sub.txt | 173 | 76 | 16 | 0 | 0 | 0.0% | OK |
+| R3ZARAHIMI/Original-Configs.txt | 129 | 41 | 18 | 3 | 2 | 4.9% | OK |
+| roosterkid/V2RAY_RAW.txt | 43 | 3 | 0 | 0 | 0 | 0.0% | OK |
+| MahanKenway/vless.txt | 129 | 60 | 7 | 4 | 4 | 6.7% | OK |
+| luckylukam/configs_tested.txt | 125 | 63 | 1 | 0 | 0 | 0.0% | OK |
+| iampedii/base64.txt | 136 | 19 | 12 | 1 | 1 | 5.3% | OK |
+| Au1rxx/v2ray-base64.txt | 1679 | 106 | 46 | 8 | 8 | 7.5% | OK |
+| 0xRadikal/configs.txt | 1234 | 141 | 93 | 11 | 7 | 5.0% | OK |
+| cdn.jsdelivr.net/configs_base64.txt | 6507 | 497 | 13 | 0 | 0 | 0.0% | OK |
+| F0rc3Run/proxies.txt | 178 | 0 | 0 | 0 | 0 | 0.0% | OK |
+| ermaozi/v2ray.txt | 212 | 59 | 0 | 0 | 0 | 0.0% | OK |
+| ninjastrikers/all.txt | 2337 | 256 | 21 | 3 | 1 | 0.4% | OK |
+| Farid-Karimi/mixed_iran.txt | 589 | 109 | 19 | 2 | 1 | 0.9% | OK |
+| liketolivefree/sub.txt | 270 | 98 | 8 | 3 | 1 | 1.0% | OK |
+| barry-far/Sub4.txt | 32 | 6 | 0 | 0 | 0 | 0.0% | OK |
+| 10ium/merged_base64 | 1371 | 436 | 16 | 2 | 2 | 0.5% | OK |
+| radarhub.top/vless.txt | 831 | 275 | 33 | 11 | 5 | 1.8% | OK |
+| mheidari98/vless | 8037 | 4042 | 327 | 156 | 68 | 1.7% | OK |
+| mehrtat/vless.txt | 54 | 0 | 0 | 0 | 0 | 0.0% | OK |
 
 ## Status
 
