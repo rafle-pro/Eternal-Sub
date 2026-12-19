@@ -1,4 +1,3 @@
-
 name: Gemini Sub Builder (Github-Gemini)
 
 on:
@@ -59,16 +58,43 @@ jobs:
             -D /tmp \
             --clobber
 
+          mkdir -p ./bin
           unzip -o /tmp/Xray-linux-64.zip xray -d ./bin
           chmod +x ./bin/xray
 
           ./bin/xray version
+
+      - name: Install sing-box Core
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SB_VER=$(gh release view --repo SagerNet/sing-box --json tagName -q .tagName)
+          SB_NO_V="${SB_VER#v}"
+          ASSET="sing-box-${SB_NO_V}-linux-amd64.tar.gz"
+
+          echo "SINGBOX_VERSION=$SB_VER" >> "$GITHUB_ENV"
+          echo "Installing sing-box version: $SB_VER"
+
+          gh release download "$SB_VER" \
+            --repo SagerNet/sing-box \
+            -p "$ASSET" \
+            -D /tmp \
+            --clobber
+
+          mkdir -p ./bin /tmp/sing-box-extract
+          rm -rf /tmp/sing-box-extract/*
+          tar -xzf "/tmp/${ASSET}" -C /tmp/sing-box-extract
+          cp /tmp/sing-box-extract/*/sing-box ./bin/sing-box
+          chmod +x ./bin/sing-box
+
+          ./bin/sing-box version
 
       - name: Run Tester
         run: |
           python tester.py \
             --settings settings.json \
             --xray ./bin/xray \
+            --sing-box ./bin/sing-box \
             --out-prefix Github-Gemini
 
       - name: Commit New Subscription
@@ -82,7 +108,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes - subscription identical to previous run."
           else
-            git commit -m "[skip ci] update Github-Gemini sub (xray ${XRAY_VERSION}, $(date -u '+%Y-%m-%d %H:%M') UTC)"
+            git commit -m "[skip ci] update Github-Gemini sub (xray ${XRAY_VERSION}, sing-box ${SINGBOX_VERSION}, $(date -u '+%Y-%m-%d %H:%M') UTC)"
 
             git pull --rebase --autostash origin main
             git push origin HEAD:main
