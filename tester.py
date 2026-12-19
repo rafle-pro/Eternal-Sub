@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 Github-Gemini Subscription Builder
-Version: 2.3 - Fast Pre-screening, Sustained Stability & Diagnostics Engine
+Version: 2.4 - Dual-Core (Xray + sing-box AnyTLS), Fast Pre-screening & Sustained Stability
 
 Pipeline:
 Download -> Parse & Pre-validate -> Deduplicate -> Endpoint TCP Precheck
--> Xray readiness (with stdout+stderr capture)
+-> Core readiness (Xray / sing-box with stdout+stderr capture)
 -> Multi-sample latency (fail-fast + connect-timeout) -> Stability analysis
 -> Cloudflare trace dominant Country/IP
 -> Gemini deep check with selective retry -> Quality battery
@@ -20,6 +20,7 @@ Python stdlib only.
 import argparse
 import base64
 import concurrent.futures
+import ipaddress
 import json
 import os
 import re
@@ -40,7 +41,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # CONSTANTS
 # ============================================================
 
-SCHEMES = ("vless://", "vmess://", "trojan://")
+SCHEMES = ("vless://", "vmess://", "trojan://", "anytls://")
 
 CURL = "curl.exe" if os.name == "nt" else "curl"
 
@@ -117,6 +118,11 @@ XRAY_CANDIDATES_WIN = [
     r"C:\Program Files\FlyFrogLLC\Happ\core\xray.exe",
     r"C:\v2rayN\bin\Xray\xray.exe",
     r"C:\v2rayN\xray\xray.exe",
+]
+
+SINGBOX_CANDIDATES_WIN = [
+    r"C:\v2rayN\bin\sing_box\sing-box.exe",
+    r"C:\Program Files\sing-box\sing-box.exe",
 ]
 
 # ============================================================
@@ -258,6 +264,9 @@ def get_settings(settings, args=None):
         "require_fingerprint": bool(
             settings.get("require_fingerprint", True)
         ),
+        "require_fingerprint_anytls": bool(
+            settings.get("require_fingerprint_anytls", False)
+        ),
         "allow_insecure_tls": bool(
             settings.get("allow_insecure_tls", False)
         ),
@@ -377,6 +386,14 @@ def _valid_host(host):
     return bool(host) and not any(ch.isspace() for ch in host)
 
 
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def _valid_reality_pbk(pbk):
     if not pbk or not re.fullmatch(r"[A-Za-z0-9_-]{42,44}=*", pbk):
         return False
@@ -439,6 +456,27 @@ def find_xray(explicit=None):
             return os.path.abspath(path)
 
     binary = "xray.exe" if os.name == "nt" else "xray"
+    return shutil.which(binary)
+
+
+def find_singbox(explicit=None):
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+
+    for path in SINGBOX_CANDIDATES_WIN:
+        if os.path.isfile(path):
+            return path
+
+    for path in (
+        "./bin/sing-box",
+        "./bin/sing-box.exe",
+        "./sing-box",
+        "./sing-box.exe",
+    ):
+        if os.path.isfile(path):
+            return os.path.abspath(path)
+
+    binary = "sing-box.exe" if os.name == "nt" else "sing-box"
     return shutil.which(binary)
 
 
@@ -784,10 +822,111 @@ def parse_trojan(link, allow_insecure_override=None):
     return outbound
 
 
+def parse_anytls(link, allow_insecure_override=None):
+    raw = link[9:].split("#", 1)[0]
+
+    if "@" not in raw:
+        return None
+
+    password, rest = raw.rsplit("@", 1)
+    password = urllib.parse.unquote(password).strip()
+    if not password:
+        return None
+
+    hp, _, query = rest.partition("?")
+    hp = hp.rstrip("/")
+    if not hp:
+        return None
+
+    try:
+        if hp.startswith("["):
+            host_part, sep, port_rest = hp[1:].partition("]")
+            if not sep:
+                return None
+            addr = host_part.strip()
+            port_str = port_rest.lstrip(":")
+            port = int(port_str) if port_str else 443
+        elif ":" in hp:
+            addr, port = split_host_port(hp)
+        else:
+            addr, port = hp.strip(), 443
+    except (TypeError, ValueError):
+        return None
+
+    if not _valid_host(addr) or not _valid_port(port):
+        return None
+
+    p = parse_params(query)
+
+    link_insecure = _parse_bool_flag(
+        p.get("insecure") if "insecure" in p else p.get("allowinsecure")
+    )
+    allow_insecure = (
+        bool(allow_insecure_override)
+        if allow_insecure_override is not None
+        else link_insecure
+    )
+
+    tls = {
+        "enabled": True,
+        "insecure": allow_insecure,
+    }
+
+    sni = (
+        p.get("sni") or p.get("servername") or p.get("peer") or ""
+    ).strip()
+    if sni:
+        tls["server_name"] = sni
+    elif not _is_ip_literal(addr):
+        tls["server_name"] = addr
+
+    raw_alpn = (p.get("alpn") or "").strip()
+    if raw_alpn:
+        alpn_list = [a.strip() for a in raw_alpn.split(",") if a.strip()]
+        if alpn_list:
+            tls["alpn"] = alpn_list
+
+    fp = (p.get("fp") or p.get("fingerprint") or "").strip()
+    if fp.lower() == "none":
+        fp = ""
+    if fp:
+        tls["utls"] = {
+            "enabled": True,
+            "fingerprint": fp,
+        }
+
+    sec = (p.get("security") or "tls").strip().lower()
+    pbk = (p.get("pbk") or "").strip()
+    sid = (p.get("sid") or "").strip()
+    if sec == "reality" or pbk:
+        if not _valid_reality_pbk(pbk) or not _valid_reality_sid(sid):
+            return None
+        tls["reality"] = {
+            "enabled": True,
+            "public_key": pbk,
+            "short_id": sid,
+        }
+        if "utls" not in tls:
+            tls["utls"] = {
+                "enabled": True,
+                "fingerprint": "chrome",
+            }
+
+    return {
+        "type": "anytls",
+        "tag": "proxy",
+        "server": addr,
+        "server_port": port,
+        "password": password,
+        "tls": tls,
+    }
+
+
 PARSERS = {
     "vless://": parse_vless,
     "vmess://": parse_vmess,
     "trojan://": parse_trojan,
+    "anytls://": parse_anytls,
 }
 
 
@@ -804,9 +943,20 @@ def link_outbound(link, allow_insecure_override=None):
     return None
 
 
+def is_singbox_outbound(outbound):
+    return bool(outbound) and outbound.get("type") == "anytls"
+
+
 def extract_outbound_endpoint(outbound):
     if not outbound:
         return "", 0, ""
+
+    if is_singbox_outbound(outbound):
+        return (
+            str(outbound.get("server", "")),
+            int(outbound.get("server_port", 0)),
+            "tcp",
+        )
 
     ss = outbound.get("streamSettings", {})
     net = ss.get("network", "tcp")
@@ -837,6 +987,17 @@ def describe_link_profile(link):
     outbound = link_outbound(link)
     if not outbound:
         return "unknown", "none", "unknown", "other"
+
+    if is_singbox_outbound(outbound):
+        tls_cfg = outbound.get("tls") or {}
+        sec = (
+            "reality"
+            if (tls_cfg.get("reality") or {}).get("enabled")
+            else "tls"
+        )
+        _, port, net = extract_outbound_endpoint(outbound)
+        port_bucket = "443" if port == 443 else "other"
+        return "anytls", sec, net, port_bucket
 
     proto = outbound.get("protocol", "unknown")
     ss = outbound.get("streamSettings", {})
@@ -935,7 +1096,14 @@ def link_has_fp(link):
 
     query = link.split("?", 1)[1] if "?" in link else ""
     p = parse_params(query.split("#", 1)[0])
-    return p.get("security") == "reality" or bool(p.get("fp"))
+    fp = (p.get("fp") or p.get("fingerprint") or "").strip()
+    if fp.lower() == "none":
+        fp = ""
+    return (
+        p.get("security") == "reality"
+        or bool(p.get("pbk"))
+        or bool(fp)
+    )
 
 
 _FP_PRIORITY = {
@@ -968,8 +1136,11 @@ def fp_priority(link):
         link.split("?", 1)[1].split("#", 1)[0] if "?" in link else ""
     )
 
-    real = p.get("security") == "reality"
-    fp = (p.get("fp") or ("chrome" if real else "")).lower()
+    real = p.get("security") == "reality" or bool(p.get("pbk"))
+    raw_fp = (p.get("fp") or p.get("fingerprint") or "").strip()
+    if raw_fp.lower() == "none":
+        raw_fp = ""
+    fp = (raw_fp or ("chrome" if real else "")).lower()
     rank = _FP_PRIORITY.get(fp, 10) if fp else 100
     return (rank, 0 if real else 1)
 
@@ -1016,7 +1187,9 @@ def base_signature(link):
             )
 
         clean = "&".join(
-            f"{k}={v}" for k, v in sorted(p.items()) if k != "fp"
+            f"{k}={v}"
+            for k, v in sorted(p.items())
+            if k not in ("fp", "fingerprint")
         )
         return f"{path}?{clean}" if clean else path
 
@@ -1078,7 +1251,7 @@ def tcp_probe_endpoint(host, port, timeout=2.0):
 def prefilter_and_tcp_precheck(items, cfg, deadline):
     """
     1. Reject structurally invalid/unsupported links and optional WS non-443 links
-       before launching any Xray process.
+       before launching any core process.
     2. Deduplicate unique (host, port) TCP endpoints and probe reachability with
        bounded concurrency under the shared monotonic pipeline deadline.
        UDP transports (e.g., kcp) bypass TCP probing.
@@ -1230,10 +1403,10 @@ def fetch_url(url, timeout=25):
 
 
 def content_to_links(content):
-    if not re.search(r"(vless|vmess|trojan)://", content):
+    if not re.search(r"(vless|vmess|trojan|anytls)://", content):
         try:
             decoded = b64_decode("".join(content.split()))
-            if re.search(r"(vless|vmess|trojan)://", decoded):
+            if re.search(r"(vless|vmess|trojan|anytls)://", decoded):
                 content = decoded
         except Exception:
             pass
@@ -1253,7 +1426,7 @@ def _format_download_error(exc):
     return type(exc).__name__
 
 
-def collect_items(urls, require_fp=True):
+def collect_items(urls, require_fp=True, require_fp_anytls=False):
     contents = {}
     errors = {}
 
@@ -1315,7 +1488,12 @@ def collect_items(urls, require_fp=True):
                 continue
             seen.add(sig)
 
-            if require_fp and not link_has_fp(raw):
+            needs_fp = (
+                require_fp_anytls
+                if raw.startswith("anytls://")
+                else require_fp
+            )
+            if needs_fp and not link_has_fp(raw):
                 st["no_fp"] += 1
                 continue
 
@@ -1340,7 +1518,7 @@ def collect_items(urls, require_fp=True):
     return items, stats
 
 
-def load_local_configs(path, require_fp=True):
+def load_local_configs(path, require_fp=True, require_fp_anytls=False):
     with open(path, "r", encoding="utf-8") as f:
         content = f.read()
 
@@ -1357,7 +1535,12 @@ def load_local_configs(path, require_fp=True):
             continue
         seen.add(sig)
 
-        if require_fp and not link_has_fp(raw):
+        needs_fp = (
+            require_fp_anytls
+            if raw.startswith("anytls://")
+            else require_fp
+        )
+        if needs_fp and not link_has_fp(raw):
             no_fp += 1
             continue
 
@@ -1419,7 +1602,10 @@ def _read_stderr_snippet(err_path, max_len=140):
         low = line.lower()
         if any(
             kw in low
-            for kw in ("failed", "error", "invalid", "panic", "unknown", "cannot")
+            for kw in (
+                "fatal", "failed", "error", "invalid",
+                "panic", "unknown", "cannot",
+            )
         ):
             return line[:max_len]
 
@@ -1496,6 +1682,74 @@ def start_xray(xray_path, cfg_path, port, timeout=4.0, err_path=None):
         raise XrayStartError(
             "XRAY_PORT_TIMEOUT",
             snippet or "XRAY_PORT_NOT_READY",
+        )
+
+    return proc
+
+
+def build_singbox_config(port, outbound):
+    return {
+        "log": {"level": "error"},
+        "dns": {
+            "servers": [
+                {"type": "local", "tag": "dns-local"},
+            ]
+        },
+        "inbounds": [{
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": "127.0.0.1",
+            "listen_port": port,
+        }],
+        "outbounds": [
+            outbound,
+            {"type": "direct", "tag": "direct"},
+        ],
+        "route": {
+            "final": "proxy",
+            "default_domain_resolver": "dns-local",
+        },
+    }
+
+
+def start_singbox(singbox_path, cfg_path, port, timeout=4.0, err_path=None):
+    err_file = None
+    try:
+        if err_path:
+            err_file = open(err_path, "wb")
+            stdout_target = err_file
+            stderr_target = subprocess.STDOUT
+        else:
+            stdout_target = subprocess.DEVNULL
+            stderr_target = subprocess.DEVNULL
+
+        proc = subprocess.Popen(
+            [singbox_path, "run", "-c", cfg_path],
+            stdout=stdout_target,
+            stderr=stderr_target,
+        )
+    finally:
+        if err_file is not None:
+            try:
+                err_file.close()
+            except OSError:
+                pass
+
+    if not wait_for_port(port, timeout=timeout, proc=proc):
+        exited = _process_exited(proc)
+        if not exited:
+            proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+        snippet = _read_stderr_snippet(err_path)
+        if exited:
+            raise XrayStartError("SINGBOX_CONFIG_ERROR", snippet)
+        raise XrayStartError(
+            "SINGBOX_PORT_TIMEOUT",
+            snippet or "SINGBOX_PORT_NOT_READY",
         )
 
     return proc
@@ -2136,11 +2390,9 @@ def gemini_check(port, cfg):
 # SINGLE NODE TEST
 # ============================================================
 
-def test_config(xray_path, item, cfg, workdir):
+def test_config(xray_path, item, cfg, workdir, singbox_path=None):
     idx = worker_index()
     port = cfg["base_port"] + idx
-    cfg_path = os.path.join(workdir, f"xray_w{idx}.json")
-    err_path = os.path.join(workdir, f"xray_w{idx}.err")
 
     allow_insecure_override = (
         True if cfg.get("allow_insecure_tls", False) else None
@@ -2184,40 +2436,61 @@ def test_config(xray_path, item, cfg, workdir):
         result["status"] = "UNSUPPORTED"
         return result
 
+    use_singbox = is_singbox_outbound(outbound)
+    if use_singbox and not singbox_path:
+        result["status"] = "SINGBOX_NOT_FOUND"
+        return result
+
     if cfg.get("block_ws_non_443", True) and is_blocked_ws_non_443(outbound):
         result["status"] = "WS_NON_443"
         return result
 
-    xray_config = {
-        "log": {"loglevel": "error"},
-        "inbounds": [{
-            "port": port,
-            "listen": "127.0.0.1",
-            "protocol": "socks",
-            "settings": {
-                "auth": "noauth",
-                "udp": True,
-            },
-        }],
-        "outbounds": [
-            outbound,
-            {"protocol": "freedom", "tag": "direct"},
-        ],
-    }
+    core_tag = "sb" if use_singbox else "xray"
+    cfg_path = os.path.join(workdir, f"{core_tag}_w{idx}.json")
+    err_path = os.path.join(workdir, f"{core_tag}_w{idx}.err")
+
+    if use_singbox:
+        core_config = build_singbox_config(port, outbound)
+    else:
+        core_config = {
+            "log": {"loglevel": "error"},
+            "inbounds": [{
+                "port": port,
+                "listen": "127.0.0.1",
+                "protocol": "socks",
+                "settings": {
+                    "auth": "noauth",
+                    "udp": True,
+                },
+            }],
+            "outbounds": [
+                outbound,
+                {"protocol": "freedom", "tag": "direct"},
+            ],
+        }
 
     proc = None
 
     try:
         with open(cfg_path, "w", encoding="utf-8") as f:
-            json.dump(xray_config, f)
+            json.dump(core_config, f)
 
-        proc = start_xray(
-            xray_path,
-            cfg_path,
-            port,
-            timeout=cfg.get("xray_ready_timeout_s", 4.0),
-            err_path=err_path,
-        )
+        if use_singbox:
+            proc = start_singbox(
+                singbox_path,
+                cfg_path,
+                port,
+                timeout=cfg.get("xray_ready_timeout_s", 4.0),
+                err_path=err_path,
+            )
+        else:
+            proc = start_xray(
+                xray_path,
+                cfg_path,
+                port,
+                timeout=cfg.get("xray_ready_timeout_s", 4.0),
+                err_path=err_path,
+            )
 
         # Multi-sample latency & stability
         latency = measure_latency(port, cfg)
@@ -2323,7 +2596,10 @@ def test_config(xray_path, item, cfg, workdir):
         return result
 
     except Exception as exc:
-        if "XRAY_PORT_NOT_READY" in str(exc):
+        err_text = str(exc)
+        if "SINGBOX_PORT_NOT_READY" in err_text:
+            result["status"] = "SINGBOX_PORT_TIMEOUT"
+        elif "XRAY_PORT_NOT_READY" in err_text:
             result["status"] = "XRAY_PORT_TIMEOUT"
         else:
             result["status"] = "ERROR"
@@ -2495,7 +2771,7 @@ def extract_candidate_ips(result):
         ips.add(egress)
 
     match = re.search(
-        r"@([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):",
+        r"@([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(?::|/|\?|#|$)",
         result.get("raw", ""),
     )
     if match:
@@ -2800,11 +3076,12 @@ def build_summary(
         if r.get("xray_error")
     )
 
-    # True timeouts only (excludes XRAY_CONFIG_ERROR and PING_CONN_ERROR)
+    # True timeouts only (excludes config errors and PING_CONN_ERROR)
     true_timeout_nodes = sum(
         1 for r in results
         if r.get("status") in (
             "XRAY_PORT_TIMEOUT",
+            "SINGBOX_PORT_TIMEOUT",
             "PING_TIMEOUT",
             "GEMINI_TIMEOUT",
         )
@@ -2862,6 +3139,8 @@ def build_summary(
         "timeouts": true_timeout_nodes + in_flight_timeout,
         "xray_config_errors": status_counts.get("XRAY_CONFIG_ERROR", 0),
         "xray_port_timeouts": status_counts.get("XRAY_PORT_TIMEOUT", 0),
+        "singbox_config_errors": status_counts.get("SINGBOX_CONFIG_ERROR", 0),
+        "singbox_port_timeouts": status_counts.get("SINGBOX_PORT_TIMEOUT", 0),
         "ping_timeouts": status_counts.get("PING_TIMEOUT", 0),
         "ping_conn_errors": status_counts.get("PING_CONN_ERROR", 0),
         "gemini_timeouts": status_counts.get("GEMINI_TIMEOUT", 0),
@@ -2949,7 +3228,7 @@ def write_report(
     )
 
     lines = [
-        "# Github-Gemini — Build Report (v2.3)",
+        "# Github-Gemini — Build Report (v2.4)",
         "",
         f"- **Run:** {run_link}",
         f"- **Date UTC:** {time.strftime('%Y-%m-%d %H:%M')}",
@@ -2992,11 +3271,13 @@ def write_report(
             f"- Timeouts: {summary.get('timeouts', 0)} "
             f"(ping={summary.get('ping_timeouts', 0)}, "
             f"xray_port={summary.get('xray_port_timeouts', 0)}, "
+            f"singbox_port={summary.get('singbox_port_timeouts', 0)}, "
             f"gemini={summary.get('gemini_timeouts', 0)}, "
             f"in-flight={summary.get('in_flight_timeout', 0)})"
         ),
         (
-            f"- Xray config errors: {summary.get('xray_config_errors', 0)} | "
+            f"- Core config errors: xray={summary.get('xray_config_errors', 0)}, "
+            f"sing-box={summary.get('singbox_config_errors', 0)} | "
             f"Ping conn errors: {summary.get('ping_conn_errors', 0)}"
         ),
         (
@@ -3034,7 +3315,7 @@ def write_report(
     if top_xray_errors:
         lines += [
             "",
-            "## Top Xray startup errors",
+            "## Top core startup errors",
             "",
             "| Error | Count |",
             "|---|---:|",
@@ -3145,12 +3426,13 @@ def main():
     started_mono = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Github-Gemini Subscription Builder v2.3"
+        description="Github-Gemini Subscription Builder v2.4"
     )
     parser.add_argument("--settings", default="settings.json")
     parser.add_argument("--configs-file")
     parser.add_argument("--out-prefix", default="Github-Gemini")
     parser.add_argument("--xray")
+    parser.add_argument("--sing-box", dest="sing_box")
     parser.add_argument("--workers", type=int)
     parser.add_argument("--max-configs", type=int)
     parser.add_argument("--dry-run", action="store_true")
@@ -3163,7 +3445,7 @@ def main():
     deadline = started_mono + cfg["runtime_budget_min"] * 60.0
 
     print("=" * 75)
-    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.3")
+    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.4")
     print("=" * 75)
     print(
         f"Workers={cfg['workers']} | "
@@ -3189,6 +3471,7 @@ def main():
         items, sub_stats = load_local_configs(
             args.configs_file,
             cfg["require_fingerprint"],
+            cfg["require_fingerprint_anytls"],
         )
     else:
         urls = settings.get("subscription_urls", [])
@@ -3200,6 +3483,7 @@ def main():
         items, sub_stats = collect_items(
             urls,
             cfg["require_fingerprint"],
+            cfg["require_fingerprint_anytls"],
         )
 
     total_no_fp = sum(st.get("no_fp", 0) for st in sub_stats)
@@ -3237,7 +3521,7 @@ def main():
     items, pre_stats = prefilter_and_tcp_precheck(items, cfg, deadline)
 
     print(
-        f"[+] Ready for Xray: {len(items)} | "
+        f"[+] Ready for testing: {len(items)} | "
         f"unsupported={pre_stats['pre_unsupported']} | "
         f"ws_non_443={pre_stats['ws_non_443_filtered']} | "
         f"tcp_dropped={pre_stats['tcp_dropped']} "
@@ -3246,7 +3530,7 @@ def main():
     )
 
     # --------------------------------------------------------
-    # 3. Xray
+    # 3. Cores (Xray & sing-box)
     # --------------------------------------------------------
 
     xray_path = find_xray(args.xray)
@@ -3255,6 +3539,12 @@ def main():
         sys.exit(2)
 
     print(f"[+] Xray: {xray_path}")
+
+    singbox_path = find_singbox(args.sing_box)
+    if singbox_path:
+        print(f"[+] sing-box: {singbox_path}")
+    else:
+        print("[!] sing-box binary not found (anytls configs will be skipped).")
 
     workdir = os.path.join(
         os.environ.get("RUNNER_TEMP", os.environ.get("TEMP", "/tmp")),
@@ -3302,7 +3592,9 @@ def main():
 
     results, sched_stats = run_bounded_tests(
         items=items,
-        test_fn=lambda item: test_config(xray_path, item, cfg, workdir),
+        test_fn=lambda item: test_config(
+            xray_path, item, cfg, workdir, singbox_path=singbox_path
+        ),
         max_workers=cfg["workers"],
         deadline=deadline,
         on_result=log_result,
@@ -3368,7 +3660,7 @@ def main():
     final_nodes = (
         list(gemini_ok)
         + list(iran_ok)
-        + (list(alive_only) if cfg["include_alive_no_gemini"] else [])
+        + (list(alive_only) if cfg.get("include_alive_no_gemini", False) else [])
     )
     for node in final_nodes:
         st = by_sub.get(node.get("sub"))
@@ -3402,7 +3694,7 @@ def main():
         f"ws_non_443={summary['ws_non_443_filtered']} | "
         f"tcp_dropped={summary['tcp_dropped']} ({summary['tcp_duration_s']}s)"
     )
-    print(f"Tested (Xray): {summary['tested']}")
+    print(f"Tested (Xray/sing-box): {summary['tested']}")
     print(f"Alive: {summary['alive']}")
     print(f"Allowed country: {summary['allowed_country']}")
     print(f"Iran alive: {summary['iran_alive']}")
@@ -3416,11 +3708,13 @@ def main():
         f"Timeouts: {summary['timeouts']} "
         f"(ping={summary['ping_timeouts']}, "
         f"xray_port={summary['xray_port_timeouts']}, "
+        f"singbox_port={summary['singbox_port_timeouts']}, "
         f"gemini={summary['gemini_timeouts']}, "
         f"in-flight={summary['in_flight_timeout']})"
     )
     print(
-        f"Xray config errors: {summary['xray_config_errors']} | "
+        f"Core config errors: xray={summary['xray_config_errors']}, "
+        f"sing-box={summary['singbox_config_errors']} | "
         f"Ping conn errors: {summary['ping_conn_errors']}"
     )
     print(
