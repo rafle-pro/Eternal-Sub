@@ -8,6 +8,7 @@
 
   "include_alive_no_gemini": false,
   "require_fingerprint": true,
+  "require_fingerprint_anytls": false,
   "allow_insecure_tls": false,
   "block_ws_non_443": true,
 
@@ -77,6 +78,10 @@
   ],
 
   "subscription_urls": [
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/protocols/anytls.txt",
+    "https://raw.githubusercontent.com/wiki/gfpcom/free-proxy-list/lists/anytls.txt",
+    "https://raw.githubusercontent.com/hamedcode/port-based-v2ray-configs/main/sub/top100.txt",
+    "https://raw.githubusercontent.com/rtwo2/FastNodes/outputs/sub/top.txt",
     "https://raw.githubusercontent.com/pourih/pfs-servers-list/refs/heads/main/verified.txt",
     "https://github.com/miladtahanian/V2RayCFGDumper/raw/refs/heads/main/sub.txt",
     "https://github.com/R3ZARAHIMI/tg-v2ray-configs-every2h/raw/refs/heads/main/Original-Configs.txt",
@@ -96,6 +101,9 @@
     "https://raw.githubusercontent.com/10ium/V2Hub3/main/merged_base64",
     "https://radarhub.top/by-protocol/vless.txt",
     "https://raw.githubusercontent.com/mheidari98/.proxy/main/vless",
-    "https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt"
+    "https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
+    "https://raw.githubusercontent.com/hamedcode/port-based-v2ray-configs/main/sub/vless.txt",
+    "https://raw.githubusercontent.com/rtwo2/FastNodes/outputs/sub/protocols/vless.txt",
+    "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt"
   ]
 }
