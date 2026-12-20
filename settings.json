@@ -12,6 +12,8 @@
   "allow_insecure_tls": false,
   "block_ws_non_443": true,
   "block_grpc": true,
+  "block_ir_domains": true,
+  "strict_xray_v26_compat": true,
   "allowed_protocols": [
     "vless",
     "vmess",
@@ -95,7 +97,6 @@
     "https://github.com/R3ZARAHIMI/tg-v2ray-configs-every2h/raw/refs/heads/main/Original-Configs.txt",
     "https://github.com/roosterkid/openproxylist/raw/refs/heads/main/V2RAY_RAW.txt",
     "https://github.com/MahanKenway/Freedom-V2Ray/raw/refs/heads/main/configs/vless.txt",
-    "https://raw.githubusercontent.com/luckylukam/tel-fetch1/main/output/configs_tested.txt",
     "https://github.com/iampedii/whitedns-sub/raw/refs/heads/main/base64.txt",
     "https://github.com/Au1rxx/free-vpn-subscriptions/raw/refs/heads/main/output/v2ray-base64.txt",
     "https://github.com/0xRadikal/Free-v2ray-Configs/raw/refs/heads/main/verified/configs.txt",
@@ -105,10 +106,8 @@
     "https://github.com/ninjastrikers/nexus-nodes/raw/refs/heads/main/configs/all.txt",
     "https://github.com/Farid-Karimi/Config-Collector/raw/refs/heads/main/mixed_iran.txt",
     "https://raw.githubusercontent.com/liketolivefree/kobabi/main/sub.txt",
-    "https://raw.githubusercontent.com/10ium/V2Hub3/main/merged_base64",
     "https://radarhub.top/by-protocol/vless.txt",
     "https://raw.githubusercontent.com/mheidari98/.proxy/main/vless",
-    "https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
     "https://raw.githubusercontent.com/hamedcode/port-based-v2ray-configs/main/sub/vless.txt",
     "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt"
   ]
