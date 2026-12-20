@@ -3370,8 +3370,8 @@ def write_report(
         "",
         (
             f"- Pre-filtered: unsupported={summary.get('pre_unsupported', 0)}, "
-            f"proto={summary.get('proto_filtered', 0)}, "
             f"ws_non_443={summary.get('ws_non_443_filtered', 0)}, "
+            f"proto={summary.get('proto_filtered', 0)}, "
             f"grpc={summary.get('grpc_filtered', 0)}"
         ),
         (
@@ -3472,23 +3472,24 @@ def write_report(
         "",
         "## Gemini nodes ranking",
         "",
-        "| Rank | Country | RankScore | QualScore | DL (Mbps) | UP (Mbps) | Median | P95 | Jitter | Success |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Rank | Country | Score | Ping | Median | P95 | Jitter | Success | RankScore | DL (Mbps) | UP (Mbps) |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for index, node in enumerate(gemini_nodes, 1):
+        ping_val = node.get("ping", node.get("median_ping", node.get("median", 0)))
         med_val = node.get("median_ping", node.get("median", 0))
         p95_val = node.get("p95_ping", node.get("p95", 0))
         r_score = node.get("rank_score", node.get("quality_score", 0.0))
         lines.append(
             f"| {index} | {node['loc']} | "
-            f"{r_score:.2f} | "
             f"{node['quality_score']:.2f} | "
-            f"{node.get('dl_mbps', 0.0):.2f} | "
-            f"{node.get('up_mbps', 0.0):.2f} | "
-            f"{med_val} | {p95_val} | "
+            f"{ping_val} | {med_val} | {p95_val} | "
             f"{node['jitter']} | "
-            f"{node['success_rate'] * 100:.0f}% |"
+            f"{node['success_rate'] * 100:.0f}% | "
+            f"{r_score:.2f} | "
+            f"{node.get('dl_mbps', 0.0):.2f} | "
+            f"{node.get('up_mbps', 0.0):.2f} |"
         )
 
     if iran_nodes:
@@ -3496,22 +3497,23 @@ def write_report(
             "",
             "## Iran nodes ranking",
             "",
-            "| Rank | Country | RankScore | QualScore | DL (Mbps) | UP (Mbps) | Median | P95 | Jitter | Success |",
-            "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Rank | Country | Score | Ping | Median | P95 | Jitter | Success | RankScore | DL (Mbps) | UP (Mbps) |",
+            "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for index, node in enumerate(iran_nodes, 1):
+            ping_val = node.get("ping", node.get("median_ping", node.get("median", 0)))
             med_val = node.get("median_ping", node.get("median", 0))
             p95_val = node.get("p95_ping", node.get("p95", 0))
             r_score = node.get("rank_score", node.get("quality_score", 0.0))
             lines.append(
                 f"| {index} | {node['loc']} | "
-                f"{r_score:.2f} | "
                 f"{node['quality_score']:.2f} | "
-                f"{node.get('dl_mbps', 0.0):.2f} | "
-                f"{node.get('up_mbps', 0.0):.2f} | "
-                f"{med_val} | {p95_val} | "
+                f"{ping_val} | {med_val} | {p95_val} | "
                 f"{node['jitter']} | "
-                f"{node['success_rate'] * 100:.0f}% |"
+                f"{node['success_rate'] * 100:.0f}% | "
+                f"{r_score:.2f} | "
+                f"{node.get('dl_mbps', 0.0):.2f} | "
+                f"{node.get('up_mbps', 0.0):.2f} |"
             )
 
     lines += [
