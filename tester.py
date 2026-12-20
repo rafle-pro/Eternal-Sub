@@ -2,15 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 Github-Gemini Subscription Builder
-Version: 2.4 - Dual-Core (Xray + sing-box AnyTLS), Fast Pre-screening & Sustained Stability
+Version: 2.5 - Dual-Core (Xray + sing-box AnyTLS), Throughput Ranking & High-Stability Engine
 
 Pipeline:
 Download -> Parse & Pre-validate -> Deduplicate -> Endpoint TCP Precheck
--> Core readiness (Xray / sing-box with stdout+stderr capture)
+-> Core readiness (Xray / sing-box with root-cause stderr capture)
 -> Multi-sample latency (fail-fast + connect-timeout) -> Stability analysis
 -> Cloudflare trace dominant Country/IP
--> Gemini deep check with selective retry -> Quality battery
--> Sustained stability re-check -> Quality ranking
+-> Gemini deep check with selective retry -> Quality & Throughput battery
+-> Sustained stability re-check -> Composite Throughput + Quality ranking
 -> Score & Egress-IP filtering -> GreyNoise
 -> Subscription output & Diagnostic Report
 
@@ -43,6 +43,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 SCHEMES = ("vless://", "vmess://", "trojan://", "anytls://")
 
+DEFAULT_ALLOWED_PROTOCOLS = {"vless", "vmess", "trojan", "anytls"}
+
 CURL = "curl.exe" if os.name == "nt" else "curl"
 
 FLAG_GEMINI = "\u264a"
@@ -71,8 +73,8 @@ VALID_VMESS_SECURITIES = {
 }
 
 DEFAULT_ALLOWED = {
-    "US", "CA", "DE", "FR", "NL", "GB", "CH", "NO",
-    "TR", "AE", "SG", "AU", "NZ", "FI", "SE", "IE", "BE",
+    "DE", "NL", "FR", "GB", "TR", "CH", "FI", "SE", "NO",
+    "BE", "IE", "AE", "AT", "PL", "IT", "ES", "CZ", "RO",
 }
 
 UNSUPPORTED_GEMINI_COUNTRIES = {
@@ -244,6 +246,16 @@ def get_settings(settings, args=None):
         for c in settings.get("allowed_countries", list(DEFAULT_ALLOWED))
     }
 
+    raw_allowed_protocols = settings.get("allowed_protocols")
+    if raw_allowed_protocols is None:
+        allowed_protocols = set(DEFAULT_ALLOWED_PROTOCOLS)
+    else:
+        allowed_protocols = {
+            str(p).strip().lower()
+            for p in raw_allowed_protocols
+            if str(p).strip()
+        }
+
     return {
         "workers": max(
             1, int(arg_workers or settings.get("workers", 32))
@@ -273,6 +285,10 @@ def get_settings(settings, args=None):
         "block_ws_non_443": bool(
             settings.get("block_ws_non_443", True)
         ),
+        "block_grpc": bool(
+            settings.get("block_grpc", False)
+        ),
+        "allowed_protocols": allowed_protocols,
         "tcp_precheck": bool(settings.get("tcp_precheck", True)),
         "tcp_precheck_timeout_s": max(
             0.3, float(settings.get("tcp_precheck_timeout_s", 2.0))
@@ -325,7 +341,7 @@ def get_settings(settings, args=None):
         "gemini_retries": gemini_retries,
         "gemini_retry_delay_s": gemini_retry_delay_s,
 
-        # Quality battery
+        # Quality & throughput battery
         "quality": {
             "enabled": bool(settings.get("quality_test", True)),
             "ka_requests": int(settings.get("ka_requests", 6)),
@@ -947,6 +963,14 @@ def is_singbox_outbound(outbound):
     return bool(outbound) and outbound.get("type") == "anytls"
 
 
+def outbound_protocol(outbound):
+    if not outbound:
+        return ""
+    if is_singbox_outbound(outbound):
+        return "anytls"
+    return str(outbound.get("protocol") or "").strip().lower()
+
+
 def extract_outbound_endpoint(outbound):
     if not outbound:
         return "", 0, ""
@@ -1250,8 +1274,8 @@ def tcp_probe_endpoint(host, port, timeout=2.0):
 
 def prefilter_and_tcp_precheck(items, cfg, deadline):
     """
-    1. Reject structurally invalid/unsupported links and optional WS non-443 links
-       before launching any core process.
+    1. Reject structurally invalid/unsupported links, disallowed protocols,
+       WS non-443 links, and optional gRPC links before launching any core.
     2. Deduplicate unique (host, port) TCP endpoints and probe reachability with
        bounded concurrency under the shared monotonic pipeline deadline.
        UDP transports (e.g., kcp) bypass TCP probing.
@@ -1261,12 +1285,16 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
         True if cfg.get("allow_insecure_tls", False) else None
     )
     block_ws_non_443 = bool(cfg.get("block_ws_non_443", True))
+    block_grpc = bool(cfg.get("block_grpc", False))
+    allowed_protocols = cfg.get("allowed_protocols")
     tcp_enabled = bool(cfg.get("tcp_precheck", True))
     tcp_timeout = float(cfg.get("tcp_precheck_timeout_s", 2.0))
     tcp_workers = max(1, int(cfg.get("tcp_precheck_workers", 128)))
 
     pre_unsupported = 0
+    proto_filtered = 0
     ws_non_443_filtered = 0
+    grpc_filtered = 0
     skipped_udp = 0
     staged = []
     unique_endpoints = []
@@ -1280,11 +1308,19 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
             pre_unsupported += 1
             continue
 
+        if allowed_protocols and outbound_protocol(outbound) not in allowed_protocols:
+            proto_filtered += 1
+            continue
+
         if block_ws_non_443 and is_blocked_ws_non_443(outbound):
             ws_non_443_filtered += 1
             continue
 
         host, port, net = extract_outbound_endpoint(outbound)
+        if block_grpc and net == "grpc":
+            grpc_filtered += 1
+            continue
+
         if not tcp_enabled or net in UDP_NETWORKS:
             if tcp_enabled and net in UDP_NETWORKS:
                 skipped_udp += 1
@@ -1300,7 +1336,9 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
     if not tcp_enabled or not unique_endpoints:
         return [it for it, _ in staged], {
             "pre_unsupported": pre_unsupported,
+            "proto_filtered": proto_filtered,
             "ws_non_443_filtered": ws_non_443_filtered,
+            "grpc_filtered": grpc_filtered,
             "tcp_enabled": tcp_enabled,
             "unique_endpoints": len(unique_endpoints),
             "reachable_endpoints": len(unique_endpoints),
@@ -1379,7 +1417,9 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
 
     return kept_items, {
         "pre_unsupported": pre_unsupported,
+        "proto_filtered": proto_filtered,
         "ws_non_443_filtered": ws_non_443_filtered,
+        "grpc_filtered": grpc_filtered,
         "tcp_enabled": True,
         "unique_endpoints": len(unique_endpoints),
         "reachable_endpoints": reachable_ep_count,
@@ -1580,7 +1620,7 @@ def _read_stderr_snippet(err_path, max_len=140):
         return ""
     try:
         with open(err_path, "r", encoding="utf-8", errors="ignore") as f:
-            raw = f.read(2048)
+            raw = f.read(4096)
     except OSError:
         return ""
 
@@ -1591,12 +1631,23 @@ def _read_stderr_snippet(err_path, max_len=140):
             continue
         if clean.startswith("Xray ") or clean.startswith("A unified platform"):
             continue
+        low = clean.lower()
+        if "is deprecated" in low or "not recommended for using" in low:
+            continue
         clean = re.sub(
             r"^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}(\.\d+)?\s*", "", clean
         )
         clean = re.sub(r"\[[^\]]+\]\s*", "", clean).strip()
         if clean:
             cleaned_lines.append(clean)
+
+    def _trim_chain(text):
+        if " > " in text:
+            parts = [p.strip() for p in text.split(" > ") if p.strip()]
+            if parts:
+                tail = " > ".join(parts[-2:])
+                return tail[-max_len:] if len(tail) > max_len else tail
+        return text[-max_len:] if len(text) > max_len else text
 
     for line in cleaned_lines:
         low = line.lower()
@@ -1607,9 +1658,9 @@ def _read_stderr_snippet(err_path, max_len=140):
                 "panic", "unknown", "cannot",
             )
         ):
-            return line[:max_len]
+            return _trim_chain(line)
 
-    return cleaned_lines[0][:max_len] if cleaned_lines else ""
+    return _trim_chain(cleaned_lines[0]) if cleaned_lines else ""
 
 
 def wait_for_port(
@@ -2018,10 +2069,10 @@ def measure_latency(port, cfg):
 
 
 # ============================================================
-# QUALITY BATTERY & SUSTAINED STABILITY RE-CHECK
+# QUALITY & THROUGHPUT BATTERY + SUSTAINED STABILITY RE-CHECK
 # ============================================================
 
-def quality_battery(port, q, workdir):
+def quality_battery(port, q, workdir, metrics_out=None):
     socks = ["--socks5-hostname", f"127.0.0.1:{port}"]
     devnull = "NUL" if os.name == "nt" else "/dev/null"
 
@@ -2048,28 +2099,38 @@ def quality_battery(port, q, workdir):
     if spread > q["ka_spread"]:
         return False, "jitter"
 
-    # 2. Download
+    # 2. Download + real throughput capture
     want = q["dl_bytes"]
     rc, output = curl_run([
         "-s",
         "-m", str(q["dl_max"]),
         *socks,
         "-o", devnull,
-        "-w", "%{size_download}",
+        "-w", "%{size_download} %{speed_download}",
         "--speed-limit", str(q["dl_min_bps"]),
         "--speed-time", str(q["dl_stall"]),
         f"https://speed.cloudflare.com/__down?bytes={want}",
     ], q["dl_max"])
 
+    parts = output.strip().split()
     try:
-        received = int(output.strip() or 0)
+        received = int(float(parts[0])) if parts else 0
     except ValueError:
         received = 0
+    try:
+        dl_bps = float(parts[1]) if len(parts) > 1 else 0.0
+    except ValueError:
+        dl_bps = 0.0
+
+    if metrics_out is not None:
+        metrics_out["dl_mbps"] = (
+            round((dl_bps * 8.0) / 1_000_000.0, 2) if dl_bps > 0.0 else 0.0
+        )
 
     if rc != 0 or received < want * 0.98:
         return False, "dl"
 
-    # 3. Upload
+    # 3. Upload + throughput capture
     upload_file = os.path.join(workdir, f"up_{port}.bin")
 
     try:
@@ -2087,13 +2148,25 @@ def quality_battery(port, q, workdir):
         "-m", str(q["up_max"]),
         *socks,
         "-o", devnull,
-        "-w", "%{http_code}",
+        "-w", "%{http_code} %{speed_upload}",
         "--data-binary", f"@{upload_file}",
         "-H", "Content-Type: application/octet-stream",
         "https://speed.cloudflare.com/__up",
     ], q["up_max"])
 
-    if rc != 0 or output.strip() != "200":
+    up_parts = output.strip().split()
+    http_code = up_parts[0] if up_parts else ""
+    try:
+        up_bps = float(up_parts[1]) if len(up_parts) > 1 else 0.0
+    except ValueError:
+        up_bps = 0.0
+
+    if metrics_out is not None:
+        metrics_out["up_mbps"] = (
+            round((up_bps * 8.0) / 1_000_000.0, 2) if up_bps > 0.0 else 0.0
+        )
+
+    if rc != 0 or http_code != "200":
         return False, "up"
 
     return True, ""
@@ -2155,7 +2228,7 @@ def sustained_stability_check(port, cfg):
 
 
 # ============================================================
-# QUALITY SCORING & RANKING
+# QUALITY SCORING & COMPOSITE THROUGHPUT RANKING
 # ============================================================
 
 def calculate_quality_score(result):
@@ -2189,14 +2262,30 @@ def calculate_quality_score(result):
     return round(score, 2)
 
 
+def calculate_rank_score(result):
+    """
+    Composite ranking score (0-100) combining base latency/stability score
+    (60%) with real measured download throughput (40% via saturation curve).
+    Falls back to base quality_score when download speed was not measured.
+    """
+    base = float(result.get("quality_score", 0.0) or 0.0)
+    dl_mbps = max(0.0, float(result.get("dl_mbps", 0.0) or 0.0))
+    if dl_mbps <= 0.0:
+        return base
+
+    speed_score = 100.0 * (dl_mbps / (dl_mbps + 10.0))
+    return round(0.60 * base + 0.40 * speed_score, 2)
+
+
 def rank_results(results):
     """
-    Rank nodes by (-quality_score, median_ping, p95_ping).
+    Rank nodes by (-rank_score, median_ping, p95_ping).
+    Falls back to quality_score when rank_score is absent.
     """
     return sorted(
         results,
         key=lambda r: (
-            -float(r.get("quality_score", 0.0)),
+            -float(r.get("rank_score", r.get("quality_score", 0.0))),
             float(
                 r.get("median_ping", r.get("median", float("inf")))
             ),
@@ -2426,14 +2515,22 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
         "google_loc": "",
         "quality_ok": True,
         "q_fail": "",
+        "dl_mbps": 0.0,
+        "up_mbps": 0.0,
         "sustained_ok": True,
         "s_fail": "",
         "quality_score": 0.0,
+        "rank_score": 0.0,
         "xray_error": "",
     }
 
     if outbound is None:
         result["status"] = "UNSUPPORTED"
+        return result
+
+    allowed_protocols = cfg.get("allowed_protocols")
+    if allowed_protocols and outbound_protocol(outbound) not in allowed_protocols:
+        result["status"] = "PROTO_FILTERED"
         return result
 
     use_singbox = is_singbox_outbound(outbound)
@@ -2443,6 +2540,11 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
 
     if cfg.get("block_ws_non_443", True) and is_blocked_ws_non_443(outbound):
         result["status"] = "WS_NON_443"
+        return result
+
+    _, _, net = extract_outbound_endpoint(outbound)
+    if cfg.get("block_grpc", False) and net == "grpc":
+        result["status"] = "GRPC_BLOCKED"
         return result
 
     core_tag = "sb" if use_singbox else "xray"
@@ -2537,11 +2639,14 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
             result["status"] = "PASS_IRAN"
 
             if cfg["quality"]["enabled"]:
+                q_metrics = {}
                 q_ok, reason = quality_battery(
-                    port, cfg["quality"], workdir
+                    port, cfg["quality"], workdir, metrics_out=q_metrics
                 )
                 result["quality_ok"] = q_ok
                 result["q_fail"] = reason
+                result["dl_mbps"] = q_metrics.get("dl_mbps", 0.0)
+                result["up_mbps"] = q_metrics.get("up_mbps", 0.0)
                 if not q_ok:
                     result["status"] = "IRAN_QFAIL"
 
@@ -2553,6 +2658,7 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
                     result["status"] = "IRAN_SUSTAIN_FAIL"
 
             result["quality_score"] = calculate_quality_score(result)
+            result["rank_score"] = calculate_rank_score(result)
             return result
 
         if country not in cfg["allowed_countries"]:
@@ -2569,9 +2675,14 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
         candidate_for_sub = gemini_ok or cfg["include_alive_no_gemini"]
 
         if cfg["quality"]["enabled"] and candidate_for_sub:
-            q_ok, reason = quality_battery(port, cfg["quality"], workdir)
+            q_metrics = {}
+            q_ok, reason = quality_battery(
+                port, cfg["quality"], workdir, metrics_out=q_metrics
+            )
             result["quality_ok"] = q_ok
             result["q_fail"] = reason
+            result["dl_mbps"] = q_metrics.get("dl_mbps", 0.0)
+            result["up_mbps"] = q_metrics.get("up_mbps", 0.0)
 
             if not q_ok:
                 result["status"] = (
@@ -2588,6 +2699,7 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
                 )
 
         result["quality_score"] = calculate_quality_score(result)
+        result["rank_score"] = calculate_rank_score(result)
         return result
 
     except XrayStartError as exc:
@@ -2679,6 +2791,9 @@ def run_bounded_tests(
                 "sustained_ok": False,
                 "status": "ERROR",
                 "quality_score": 0.0,
+                "rank_score": 0.0,
+                "dl_mbps": 0.0,
+                "up_mbps": 0.0,
                 "q_fail": "",
                 "s_fail": "",
                 "ping": 0.0,
@@ -3096,6 +3211,12 @@ def build_summary(
         if float(r.get("median_ping", r.get("median", 0.0)) or 0.0) > 0.0
     ]
 
+    gemini_dl = [
+        float(r.get("dl_mbps", 0.0))
+        for r in gemini_ok
+        if float(r.get("dl_mbps", 0.0) or 0.0) > 0.0
+    ]
+
     final_nodes = (
         list(gemini_ok)
         + list(iran_ok)
@@ -3115,7 +3236,9 @@ def build_summary(
 
     return {
         "pre_unsupported": int(pre_stats.get("pre_unsupported", 0)),
+        "proto_filtered": int(pre_stats.get("proto_filtered", 0)),
         "ws_non_443_filtered": int(pre_stats.get("ws_non_443_filtered", 0)),
+        "grpc_filtered": int(pre_stats.get("grpc_filtered", 0)),
         "tcp_dropped": int(pre_stats.get("tcp_dropped", 0)),
         "tcp_unique_endpoints": int(pre_stats.get("unique_endpoints", 0)),
         "tcp_reachable_endpoints": int(pre_stats.get("reachable_endpoints", 0)),
@@ -3191,6 +3314,10 @@ def build_summary(
             ]),
             2,
         ) if gemini_ok else 0.0,
+        "avg_dl_mbps": round(
+            statistics.mean(gemini_dl),
+            2,
+        ) if gemini_dl else 0.0,
     }
 
 
@@ -3228,7 +3355,7 @@ def write_report(
     )
 
     lines = [
-        "# Github-Gemini — Build Report (v2.4)",
+        "# Github-Gemini — Build Report (v2.5)",
         "",
         f"- **Run:** {run_link}",
         f"- **Date UTC:** {time.strftime('%Y-%m-%d %H:%M')}",
@@ -3243,7 +3370,9 @@ def write_report(
         "",
         (
             f"- Pre-filtered: unsupported={summary.get('pre_unsupported', 0)}, "
-            f"ws_non_443={summary.get('ws_non_443_filtered', 0)}"
+            f"proto={summary.get('proto_filtered', 0)}, "
+            f"ws_non_443={summary.get('ws_non_443_filtered', 0)}, "
+            f"grpc={summary.get('grpc_filtered', 0)}"
         ),
         (
             f"- TCP precheck: dropped={summary.get('tcp_dropped', 0)} "
@@ -3298,6 +3427,7 @@ def write_report(
         f"- Median jitter: {summary['median_jitter']} ms",
         f"- Mean probe success rate: {summary.get('avg_success_rate', 0.0) * 100:.1f}%",
         f"- Mean Gemini quality score: {summary.get('avg_quality_score', 0.0)}",
+        f"- Mean Gemini download speed: {summary.get('avg_dl_mbps', 0.0)} Mbps",
         "",
         "## Failure and status breakdown",
         "",
@@ -3342,18 +3472,21 @@ def write_report(
         "",
         "## Gemini nodes ranking",
         "",
-        "| Rank | Country | Score | Ping | Median | P95 | Jitter | Success |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|",
+        "| Rank | Country | RankScore | QualScore | DL (Mbps) | UP (Mbps) | Median | P95 | Jitter | Success |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for index, node in enumerate(gemini_nodes, 1):
-        ping_val = node.get("ping", node.get("median_ping", node.get("median", 0)))
         med_val = node.get("median_ping", node.get("median", 0))
         p95_val = node.get("p95_ping", node.get("p95", 0))
+        r_score = node.get("rank_score", node.get("quality_score", 0.0))
         lines.append(
             f"| {index} | {node['loc']} | "
+            f"{r_score:.2f} | "
             f"{node['quality_score']:.2f} | "
-            f"{ping_val} | {med_val} | {p95_val} | "
+            f"{node.get('dl_mbps', 0.0):.2f} | "
+            f"{node.get('up_mbps', 0.0):.2f} | "
+            f"{med_val} | {p95_val} | "
             f"{node['jitter']} | "
             f"{node['success_rate'] * 100:.0f}% |"
         )
@@ -3363,17 +3496,20 @@ def write_report(
             "",
             "## Iran nodes ranking",
             "",
-            "| Rank | Country | Score | Ping | Median | P95 | Jitter | Success |",
-            "|---:|---|---:|---:|---:|---:|---:|---:|",
+            "| Rank | Country | RankScore | QualScore | DL (Mbps) | UP (Mbps) | Median | P95 | Jitter | Success |",
+            "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for index, node in enumerate(iran_nodes, 1):
-            ping_val = node.get("ping", node.get("median_ping", node.get("median", 0)))
             med_val = node.get("median_ping", node.get("median", 0))
             p95_val = node.get("p95_ping", node.get("p95", 0))
+            r_score = node.get("rank_score", node.get("quality_score", 0.0))
             lines.append(
                 f"| {index} | {node['loc']} | "
+                f"{r_score:.2f} | "
                 f"{node['quality_score']:.2f} | "
-                f"{ping_val} | {med_val} | {p95_val} | "
+                f"{node.get('dl_mbps', 0.0):.2f} | "
+                f"{node.get('up_mbps', 0.0):.2f} | "
+                f"{med_val} | {p95_val} | "
                 f"{node['jitter']} | "
                 f"{node['success_rate'] * 100:.0f}% |"
             )
@@ -3426,7 +3562,7 @@ def main():
     started_mono = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Github-Gemini Subscription Builder v2.4"
+        description="Github-Gemini Subscription Builder v2.5"
     )
     parser.add_argument("--settings", default="settings.json")
     parser.add_argument("--configs-file")
@@ -3445,7 +3581,7 @@ def main():
     deadline = started_mono + cfg["runtime_budget_min"] * 60.0
 
     print("=" * 75)
-    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.4")
+    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.5")
     print("=" * 75)
     print(
         f"Workers={cfg['workers']} | "
@@ -3459,6 +3595,7 @@ def main():
         f"Runtime budget={cfg['runtime_budget_min']} min | "
         f"TCPPrecheck={cfg['tcp_precheck']} | "
         f"BlockWSNon443={cfg['block_ws_non_443']} | "
+        f"BlockGRPC={cfg['block_grpc']} | "
         f"Sustained={cfg['sustained']['enabled']} | "
         f"MinScore={cfg['min_quality_score']}"
     )
@@ -3523,7 +3660,9 @@ def main():
     print(
         f"[+] Ready for testing: {len(items)} | "
         f"unsupported={pre_stats['pre_unsupported']} | "
+        f"proto={pre_stats['proto_filtered']} | "
         f"ws_non_443={pre_stats['ws_non_443_filtered']} | "
+        f"grpc={pre_stats['grpc_filtered']} | "
         f"tcp_dropped={pre_stats['tcp_dropped']} "
         f"({pre_stats['reachable_endpoints']}/{pre_stats['unique_endpoints']} "
         f"endpoints reachable in {pre_stats['duration_s']}s)"
@@ -3572,9 +3711,9 @@ def main():
         if status == "PASS_GEMINI":
             tprint(
                 f"[{done}] PASS {result['loc']} "
-                f"score={result['quality_score']:.2f} "
+                f"rank={result.get('rank_score', result['quality_score']):.2f} "
+                f"dl={result.get('dl_mbps', 0.0):.1f}Mbps "
                 f"ping={result['ping']:.0f}ms "
-                f"P95={result['p95']:.0f}ms "
                 f"jitter={result['jitter']:.0f}ms "
                 f"ok={result['latency_samples_ok']}/{result['latency_samples_total']} "
                 f"{name}"
@@ -3582,9 +3721,10 @@ def main():
         elif status == "PASS_IRAN":
             tprint(
                 f"[{done}] IRAN "
-                f"score={result['quality_score']:.2f} "
+                f"rank={result.get('rank_score', result['quality_score']):.2f} "
+                f"dl={result.get('dl_mbps', 0.0):.1f}Mbps "
                 f"ping={result['ping']:.0f}ms "
-                f"P95={result['p95']:.0f}ms "
+                f"jitter={result['jitter']:.0f}ms "
                 f"{name}"
             )
         else:
@@ -3691,7 +3831,9 @@ def main():
     print("=" * 75)
     print(
         f"Pre-filtered: unsupported={summary['pre_unsupported']} | "
+        f"proto={summary['proto_filtered']} | "
         f"ws_non_443={summary['ws_non_443_filtered']} | "
+        f"grpc={summary['grpc_filtered']} | "
         f"tcp_dropped={summary['tcp_dropped']} ({summary['tcp_duration_s']}s)"
     )
     print(f"Tested (Xray/sing-box): {summary['tested']}")
@@ -3731,6 +3873,7 @@ def main():
     print(f"Median jitter: {summary['median_jitter']} ms")
     print(f"Mean probe success rate: {summary['avg_success_rate'] * 100:.1f}%")
     print(f"Mean Gemini quality score: {summary['avg_quality_score']}")
+    print(f"Mean Gemini download speed: {summary['avg_dl_mbps']} Mbps")
     print()
     print(f"FINAL SUBSCRIPTION: {summary['in_sub']}")
     print(
@@ -3743,15 +3886,15 @@ def main():
     print("TOP GEMINI NODES")
     print("-" * 75)
     for index, result in enumerate(gemini_ok[:20], 1):
+        r_score = result.get("rank_score", result["quality_score"])
         print(
             f"{index:>2}. {result['loc']} "
-            f"Score={result['quality_score']:>6.2f} "
-            f"Ping={result['ping']:>7.2f} "
-            f"Median={result['median']:>7.2f} "
-            f"P95={result['p95']:>7.2f} "
-            f"Jitter={result['jitter']:>7.2f} "
-            f"Succ={result['success_rate'] * 100:>3.0f}% "
-            f"{result['name'][:22]}"
+            f"Rank={r_score:>6.2f} "
+            f"DL={result.get('dl_mbps', 0.0):>6.1f}M "
+            f"UP={result.get('up_mbps', 0.0):>5.1f}M "
+            f"Med={result['median']:>6.1f} "
+            f"Jit={result['jitter']:>5.1f} "
+            f"{result['name'][:20]}"
         )
 
     if iran_ok:
@@ -3759,13 +3902,14 @@ def main():
         print("TOP IRAN NODES")
         print("-" * 75)
         for index, result in enumerate(iran_ok[:10], 1):
+            r_score = result.get("rank_score", result["quality_score"])
             print(
                 f"{index:>2}. IR "
-                f"Score={result['quality_score']:>6.2f} "
-                f"Ping={result['ping']:>7.2f} "
-                f"P95={result['p95']:>7.2f} "
-                f"Jitter={result['jitter']:>7.2f} "
-                f"{result['name'][:25]}"
+                f"Rank={r_score:>6.2f} "
+                f"DL={result.get('dl_mbps', 0.0):>6.1f}M "
+                f"Med={result['median']:>6.1f} "
+                f"Jit={result['jitter']:>5.1f} "
+                f"{result['name'][:22]}"
             )
 
     print()
