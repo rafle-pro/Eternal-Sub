@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Github-Gemini Subscription Builder
-Version: 2.5 - Dual-Core (Xray + sing-box AnyTLS), Throughput Ranking & High-Stability Engine
+Version: 2.6 - Dual-Core (Xray v26 Compat + sing-box AnyTLS), Throughput Ranking & High-Stability Engine
 
 Pipeline:
 Download -> Parse & Pre-validate -> Deduplicate -> Endpoint TCP Precheck
@@ -56,6 +56,8 @@ TRACE_TIME_MARKER = "\n__CF_TIME_TOTAL__:"
 SUPPORTED_NETWORKS = {
     "tcp", "ws", "grpc", "http", "httpupgrade", "xhttp", "kcp",
 }
+
+VALID_REALITY_NETWORKS = {"tcp", "xhttp", "grpc"}
 
 UDP_NETWORKS = {"kcp"}
 
@@ -288,6 +290,12 @@ def get_settings(settings, args=None):
         "block_grpc": bool(
             settings.get("block_grpc", False)
         ),
+        "block_ir_domains": bool(
+            settings.get("block_ir_domains", False)
+        ),
+        "strict_xray_v26_compat": bool(
+            settings.get("strict_xray_v26_compat", False)
+        ),
         "allowed_protocols": allowed_protocols,
         "tcp_precheck": bool(settings.get("tcp_precheck", True)),
         "tcp_precheck_timeout_s": max(
@@ -406,6 +414,17 @@ def _is_ip_literal(host):
     try:
         ipaddress.ip_address(host)
         return True
+    except ValueError:
+        return False
+
+
+def _is_private_or_local_host(host):
+    h = (host or "").strip().rstrip(".").lower()
+    if not h or h == "localhost" or h.endswith(".local") or h.endswith(".lan"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
     except ValueError:
         return False
 
@@ -1007,6 +1026,48 @@ def is_blocked_ws_non_443(outbound):
     return net == "ws" and port != 443
 
 
+def is_blocked_ir_domain(outbound):
+    """
+    Proxy servers addressed by .ir hostnames conflict with domestic domain
+    bypass rules in clients and often fail DNS resolution cleanly.
+    """
+    if not outbound:
+        return False
+    host, _, _ = extract_outbound_endpoint(outbound)
+    h = host.strip().rstrip(".").lower()
+    return bool(h) and (h == "ir" or h.endswith(".ir"))
+
+
+def xray_v26_incompat_reason(outbound):
+    """
+    Detect outbound combinations rejected at startup by Xray v26+:
+    - REALITY on transports other than tcp(raw)/xhttp/grpc
+    - VLESS without TLS/REALITY or encryption on non-private hosts
+    """
+    if not outbound or is_singbox_outbound(outbound):
+        return ""
+
+    proto = outbound_protocol(outbound)
+    ss = outbound.get("streamSettings") or {}
+    sec = str(ss.get("security") or "none").strip().lower()
+    host, _, net = extract_outbound_endpoint(outbound)
+
+    if sec == "reality" and net not in VALID_REALITY_NETWORKS:
+        return "REALITY_UNSUPPORTED_NET"
+
+    if proto == "vless" and sec == "none":
+        vnext = (outbound.get("settings") or {}).get("vnext") or []
+        enc = "none"
+        if vnext and (vnext[0].get("users") or []):
+            enc = str(
+                vnext[0]["users"][0].get("encryption") or "none"
+            ).strip().lower()
+        if enc in ("", "none") and not _is_private_or_local_host(host):
+            return "VLESS_NO_ENCRYPTION"
+
+    return ""
+
+
 def describe_link_profile(link):
     outbound = link_outbound(link)
     if not outbound:
@@ -1275,7 +1336,8 @@ def tcp_probe_endpoint(host, port, timeout=2.0):
 def prefilter_and_tcp_precheck(items, cfg, deadline):
     """
     1. Reject structurally invalid/unsupported links, disallowed protocols,
-       WS non-443 links, and optional gRPC links before launching any core.
+       WS non-443 links, optional gRPC/.ir links, and Xray v26 incompatible
+       outbounds before launching any core.
     2. Deduplicate unique (host, port) TCP endpoints and probe reachability with
        bounded concurrency under the shared monotonic pipeline deadline.
        UDP transports (e.g., kcp) bypass TCP probing.
@@ -1286,6 +1348,8 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
     )
     block_ws_non_443 = bool(cfg.get("block_ws_non_443", True))
     block_grpc = bool(cfg.get("block_grpc", False))
+    block_ir_domains = bool(cfg.get("block_ir_domains", False))
+    strict_xray_v26 = bool(cfg.get("strict_xray_v26_compat", False))
     allowed_protocols = cfg.get("allowed_protocols")
     tcp_enabled = bool(cfg.get("tcp_precheck", True))
     tcp_timeout = float(cfg.get("tcp_precheck_timeout_s", 2.0))
@@ -1295,6 +1359,8 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
     proto_filtered = 0
     ws_non_443_filtered = 0
     grpc_filtered = 0
+    ir_domain_filtered = 0
+    xray_incompat_filtered = 0
     skipped_udp = 0
     staged = []
     unique_endpoints = []
@@ -1321,6 +1387,14 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
             grpc_filtered += 1
             continue
 
+        if block_ir_domains and is_blocked_ir_domain(outbound):
+            ir_domain_filtered += 1
+            continue
+
+        if strict_xray_v26 and xray_v26_incompat_reason(outbound):
+            xray_incompat_filtered += 1
+            continue
+
         if not tcp_enabled or net in UDP_NETWORKS:
             if tcp_enabled and net in UDP_NETWORKS:
                 skipped_udp += 1
@@ -1339,6 +1413,8 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
             "proto_filtered": proto_filtered,
             "ws_non_443_filtered": ws_non_443_filtered,
             "grpc_filtered": grpc_filtered,
+            "ir_domain_filtered": ir_domain_filtered,
+            "xray_incompat_filtered": xray_incompat_filtered,
             "tcp_enabled": tcp_enabled,
             "unique_endpoints": len(unique_endpoints),
             "reachable_endpoints": len(unique_endpoints),
@@ -1420,6 +1496,8 @@ def prefilter_and_tcp_precheck(items, cfg, deadline):
         "proto_filtered": proto_filtered,
         "ws_non_443_filtered": ws_non_443_filtered,
         "grpc_filtered": grpc_filtered,
+        "ir_domain_filtered": ir_domain_filtered,
+        "xray_incompat_filtered": xray_incompat_filtered,
         "tcp_enabled": True,
         "unique_endpoints": len(unique_endpoints),
         "reachable_endpoints": reachable_ep_count,
@@ -2547,6 +2625,16 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
         result["status"] = "GRPC_BLOCKED"
         return result
 
+    if cfg.get("block_ir_domains", False) and is_blocked_ir_domain(outbound):
+        result["status"] = "IR_DOMAIN_BLOCKED"
+        return result
+
+    if cfg.get("strict_xray_v26_compat", False) and not use_singbox:
+        incompat_reason = xray_v26_incompat_reason(outbound)
+        if incompat_reason:
+            result["status"] = incompat_reason
+            return result
+
     core_tag = "sb" if use_singbox else "xray"
     cfg_path = os.path.join(workdir, f"{core_tag}_w{idx}.json")
     err_path = os.path.join(workdir, f"{core_tag}_w{idx}.err")
@@ -2554,6 +2642,14 @@ def test_config(xray_path, item, cfg, workdir, singbox_path=None):
     if use_singbox:
         core_config = build_singbox_config(port, outbound)
     else:
+        if (
+            cfg.get("strict_xray_v26_compat", False)
+            and not cfg.get("allow_insecure_tls", False)
+        ):
+            tls_cfg = (outbound.get("streamSettings") or {}).get("tlsSettings")
+            if isinstance(tls_cfg, dict):
+                tls_cfg.pop("allowInsecure", None)
+
         core_config = {
             "log": {"loglevel": "error"},
             "inbounds": [{
@@ -3239,6 +3335,10 @@ def build_summary(
         "proto_filtered": int(pre_stats.get("proto_filtered", 0)),
         "ws_non_443_filtered": int(pre_stats.get("ws_non_443_filtered", 0)),
         "grpc_filtered": int(pre_stats.get("grpc_filtered", 0)),
+        "ir_domain_filtered": int(pre_stats.get("ir_domain_filtered", 0)),
+        "xray_incompat_filtered": int(
+            pre_stats.get("xray_incompat_filtered", 0)
+        ),
         "tcp_dropped": int(pre_stats.get("tcp_dropped", 0)),
         "tcp_unique_endpoints": int(pre_stats.get("unique_endpoints", 0)),
         "tcp_reachable_endpoints": int(pre_stats.get("reachable_endpoints", 0)),
@@ -3355,7 +3455,7 @@ def write_report(
     )
 
     lines = [
-        "# Github-Gemini — Build Report (v2.5)",
+        "# Github-Gemini — Build Report (v2.6)",
         "",
         f"- **Run:** {run_link}",
         f"- **Date UTC:** {time.strftime('%Y-%m-%d %H:%M')}",
@@ -3372,7 +3472,9 @@ def write_report(
             f"- Pre-filtered: unsupported={summary.get('pre_unsupported', 0)}, "
             f"ws_non_443={summary.get('ws_non_443_filtered', 0)}, "
             f"proto={summary.get('proto_filtered', 0)}, "
-            f"grpc={summary.get('grpc_filtered', 0)}"
+            f"grpc={summary.get('grpc_filtered', 0)}, "
+            f"ir_domain={summary.get('ir_domain_filtered', 0)}, "
+            f"xray_incompat={summary.get('xray_incompat_filtered', 0)}"
         ),
         (
             f"- TCP precheck: dropped={summary.get('tcp_dropped', 0)} "
@@ -3564,7 +3666,7 @@ def main():
     started_mono = time.monotonic()
 
     parser = argparse.ArgumentParser(
-        description="Github-Gemini Subscription Builder v2.5"
+        description="Github-Gemini Subscription Builder v2.6"
     )
     parser.add_argument("--settings", default="settings.json")
     parser.add_argument("--configs-file")
@@ -3583,7 +3685,7 @@ def main():
     deadline = started_mono + cfg["runtime_budget_min"] * 60.0
 
     print("=" * 75)
-    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.5")
+    print("       GITHUB-GEMINI SUBSCRIPTION BUILDER v2.6")
     print("=" * 75)
     print(
         f"Workers={cfg['workers']} | "
@@ -3598,8 +3700,8 @@ def main():
         f"TCPPrecheck={cfg['tcp_precheck']} | "
         f"BlockWSNon443={cfg['block_ws_non_443']} | "
         f"BlockGRPC={cfg['block_grpc']} | "
-        f"Sustained={cfg['sustained']['enabled']} | "
-        f"MinScore={cfg['min_quality_score']}"
+        f"BlockIR={cfg['block_ir_domains']} | "
+        f"XrayV26={cfg['strict_xray_v26_compat']}"
     )
 
     # --------------------------------------------------------
@@ -3665,6 +3767,8 @@ def main():
         f"proto={pre_stats['proto_filtered']} | "
         f"ws_non_443={pre_stats['ws_non_443_filtered']} | "
         f"grpc={pre_stats['grpc_filtered']} | "
+        f"ir_domain={pre_stats['ir_domain_filtered']} | "
+        f"xray_incompat={pre_stats['xray_incompat_filtered']} | "
         f"tcp_dropped={pre_stats['tcp_dropped']} "
         f"({pre_stats['reachable_endpoints']}/{pre_stats['unique_endpoints']} "
         f"endpoints reachable in {pre_stats['duration_s']}s)"
@@ -3836,6 +3940,8 @@ def main():
         f"proto={summary['proto_filtered']} | "
         f"ws_non_443={summary['ws_non_443_filtered']} | "
         f"grpc={summary['grpc_filtered']} | "
+        f"ir_domain={summary['ir_domain_filtered']} | "
+        f"xray_incompat={summary['xray_incompat_filtered']} | "
         f"tcp_dropped={summary['tcp_dropped']} ({summary['tcp_duration_s']}s)"
     )
     print(f"Tested (Xray/sing-box): {summary['tested']}")
