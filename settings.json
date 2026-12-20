@@ -11,6 +11,13 @@
   "require_fingerprint_anytls": false,
   "allow_insecure_tls": false,
   "block_ws_non_443": true,
+  "block_grpc": true,
+  "allowed_protocols": [
+    "vless",
+    "vmess",
+    "trojan",
+    "anytls"
+  ],
 
   "tcp_precheck": true,
   "tcp_precheck_timeout_s": 2.0,
@@ -18,20 +25,20 @@
 
   "fail_fast_latency": true,
   "latency_samples": 5,
-  "latency_min_success": 4,
+  "latency_min_success": 5,
   "latency_timeout_s": 4,
   "latency_connect_timeout_s": 2.5,
   "latency_interval_s": 0.2,
-  "latency_max_p95_ms": 8000,
-  "max_jitter_ms": 800,
+  "latency_max_p95_ms": 5000,
+  "max_jitter_ms": 250,
 
   "min_quality_score": 45,
   "dedup_egress_ip": true,
 
   "sustained_check": true,
-  "sustained_delay_s": 2.0,
-  "sustained_probes": 3,
-  "sustained_min_success": 3,
+  "sustained_delay_s": 5.0,
+  "sustained_probes": 4,
+  "sustained_min_success": 4,
   "sustained_timeout_s": 4.0,
 
   "greynoise_filter": true,
@@ -47,34 +54,35 @@
 
   "ka_requests": 6,
   "ka_req_timeout": 2,
-  "ka_spread": 8,
+  "ka_spread": 5,
 
-  "dl_bytes": 2500000,
-  "dl_min_bps": 30000,
-  "dl_stall_secs": 3,
-  "dl_max_secs": 12,
+  "dl_bytes": 5000000,
+  "dl_min_bps": 450000,
+  "dl_stall_secs": 2,
+  "dl_max_secs": 9,
 
-  "up_bytes": 524288,
-  "up_max_secs": 10,
+  "up_bytes": 1048576,
+  "up_max_secs": 6,
 
   "allowed_countries": [
-    "US",
-    "CA",
     "DE",
-    "FR",
     "NL",
+    "FR",
     "GB",
-    "CH",
-    "NO",
     "TR",
-    "AE",
-    "SG",
-    "AU",
-    "NZ",
+    "CH",
     "FI",
     "SE",
+    "NO",
+    "BE",
     "IE",
-    "BE"
+    "AE",
+    "AT",
+    "PL",
+    "IT",
+    "ES",
+    "CZ",
+    "RO"
   ],
 
   "subscription_urls": [
@@ -97,13 +105,11 @@
     "https://github.com/ninjastrikers/nexus-nodes/raw/refs/heads/main/configs/all.txt",
     "https://github.com/Farid-Karimi/Config-Collector/raw/refs/heads/main/mixed_iran.txt",
     "https://raw.githubusercontent.com/liketolivefree/kobabi/main/sub.txt",
-    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub4.txt",
     "https://raw.githubusercontent.com/10ium/V2Hub3/main/merged_base64",
     "https://radarhub.top/by-protocol/vless.txt",
     "https://raw.githubusercontent.com/mheidari98/.proxy/main/vless",
     "https://raw.githubusercontent.com/mehrtat/vless-collector/main/vless.txt",
     "https://raw.githubusercontent.com/hamedcode/port-based-v2ray-configs/main/sub/vless.txt",
-    "https://raw.githubusercontent.com/rtwo2/FastNodes/outputs/sub/protocols/vless.txt",
     "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt"
   ]
 }
