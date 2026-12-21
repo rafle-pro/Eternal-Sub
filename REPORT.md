@@ -1,122 +1,117 @@
 # Github-Gemini — Build Report (v2.6)
 
-- **Run:** https://github.com/rafle-pro/Eternal-Sub/actions/runs/50738478343
-- **Date UTC:** 2026-12-21 05:57
-- **Duration:** 4.77 min
-- **Runtime Budget:** 4.77 / 90.0 min (5.3%) — WITHIN BUDGET
+- **Run:** https://github.com/rafle-pro/Eternal-Sub/actions/runs/50837247374
+- **Date UTC:** 2026-12-21 15:48
+- **Duration:** 4.4 min
+- **Runtime Budget:** 4.4 / 90.0 min (4.9%) — WITHIN BUDGET
 
 ## Funnel
 
-- Pre-filtered: unsupported=427, ws_non_443=1085, proto=0, grpc=336, ir_domain=513, xray_incompat=13
-- TCP precheck: dropped=433 (reachable endpoints: 2451/2817 in 10.57s)
-- Tested: 3696
-- Alive: 523
-- Allowed country: 319
+- Pre-filtered: unsupported=414, ws_non_443=1118, proto=0, grpc=339, ir_domain=511, xray_incompat=14
+- TCP precheck: dropped=452 (reachable endpoints: 2500/2884 in 11.0s)
+- Tested: 3796
+- Alive: 280
+- Allowed country: 173
 - Iran alive: 0
-- Gemini pass: 43
-- Quality fail: 15 (jitter=12, ka=3)
-- Sustained fail: 0
+- Gemini pass: 37
+- Quality fail: 15 (dl=2, jitter=12, up=1)
+- Sustained fail: 1 (drop=1)
 - Low score reject: 0
-- Egress IP dedup: 3
+- Egress IP dedup: 0
 - GreyNoise reject: 0
-- Timeouts: 1042 (ping=1038, xray_port=0, singbox_port=0, gemini=4, in-flight=0)
-- Core config errors: xray=0, sing-box=0 | Ping conn errors: 2037
+- Timeouts: 1097 (ping=1095, xray_port=0, singbox_port=0, gemini=2, in-flight=0)
+- Core config errors: xray=0, sing-box=0 | Ping conn errors: 2344
 - Cancelled: 0 (unsubmitted after deadline: 0)
-- Final subscription: 25 (Gemini: 25, Iran: 0, Alive-only: 0)
+- Final subscription: 21 (Gemini: 21, Iran: 0, Alive-only: 0)
 
 ## Latency and stability
 
-- Median ping: 593.78 ms
-- Median P95: 674.99 ms
-- Median jitter: 41.64 ms
-- Mean probe success rate: 92.1%
-- Mean Gemini quality score: 64.1
-- Mean Gemini download speed: 24.98 Mbps
+- Median ping: 533.16 ms
+- Median P95: 644.55 ms
+- Median jitter: 29.26 ms
+- Mean probe success rate: 85.2%
+- Mean Gemini quality score: 66.99
+- Mean Gemini download speed: 36.26 Mbps
 
 ## Failure and status breakdown
 
 | Status | Count |
 |---|---:|
-| PING_CONN_ERROR | 2037 |
-| PING_TIMEOUT | 1038 |
-| GEMINI_BLOCKED | 265 |
-| OTHER_COUNTRY | 204 |
-| HIGH_JITTER | 98 |
-| PASS_GEMINI | 28 |
+| PING_CONN_ERROR | 2344 |
+| PING_TIMEOUT | 1095 |
+| GEMINI_BLOCKED | 128 |
+| OTHER_COUNTRY | 107 |
+| HIGH_JITTER | 77 |
+| PASS_GEMINI | 21 |
 | GEMINI_QFAIL | 15 |
-| GEMINI_NET_ERR_35 | 7 |
-| GEMINI_TIMEOUT | 4 |
+| GEMINI_NET_ERR_35 | 6 |
+| GEMINI_TIMEOUT | 2 |
+| GEMINI_SUSTAIN_FAIL | 1 |
 
 ## Final subscription profile breakdown
 
 | Protocol | Security | Network | Port | Count |
 |---|---|---|---|---:|
 | vless | reality | tcp | 443 | 10 |
-| vless | reality | tcp | other | 5 |
-| vmess | tls | tcp | other | 4 |
-| vless | reality | xhttp | other | 1 |
-| vless | reality | xhttp | 443 | 1 |
-| vless | tls | tcp | 443 | 1 |
+| vless | reality | tcp | other | 3 |
+| vless | reality | xhttp | other | 2 |
+| vmess | tls | tcp | other | 2 |
+| vless | tls | ws | 443 | 2 |
 | vmess | tls | xhttp | other | 1 |
-| vless | tls | xhttp | 443 | 1 |
-| vless | tls | tcp | other | 1 |
+| vless | reality | xhttp | 443 | 1 |
 
 ## Gemini nodes ranking
 
 | Rank | Country | Score | Ping | Median | P95 | Jitter | Success | RankScore | DL (Mbps) | UP (Mbps) |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | FR | 67.64 | 487.67 | 487.67 | 504.87 | 17.19 | 100% | 71.25 | 32.86 | 9.02 |
-| 2 | DE | 67.35 | 492.27 | 492.27 | 510.37 | 18.1 | 100% | 71.07 | 32.84 | 8.66 |
-| 3 | DE | 69.02 | 508.99 | 508.99 | 514.37 | 5.37 | 100% | 70.45 | 26.49 | 7.16 |
-| 4 | FR | 68.26 | 485.62 | 485.62 | 499.41 | 13.79 | 100% | 70.20 | 27.18 | 7.32 |
-| 5 | NL | 70.18 | 457.8 | 457.8 | 465.89 | 8.09 | 100% | 70.02 | 23.09 | 7.36 |
-| 6 | NL | 66.59 | 491.56 | 491.56 | 514.92 | 23.35 | 100% | 69.77 | 29.29 | 7.22 |
-| 7 | FR | 66.46 | 500.52 | 500.52 | 522.83 | 22.32 | 100% | 68.96 | 26.64 | 6.65 |
-| 8 | FR | 65.97 | 470.71 | 470.71 | 503.78 | 33.06 | 100% | 68.94 | 27.59 | 7.32 |
-| 9 | NL | 65.53 | 502.43 | 502.43 | 531.02 | 28.59 | 100% | 68.93 | 28.49 | 6.35 |
-| 10 | SE | 67.32 | 557.27 | 557.27 | 563.97 | 6.71 | 100% | 68.82 | 24.56 | 6.39 |
-| 11 | DE | 57.58 | 659.35 | 659.35 | 723.25 | 63.9 | 100% | 68.43 | 55.42 | 6.36 |
-| 12 | DE | 66.59 | 532.85 | 532.85 | 547.85 | 15.0 | 100% | 68.26 | 24.21 | 6.17 |
-| 13 | DE | 64.36 | 504.73 | 504.73 | 542.13 | 37.4 | 100% | 68.23 | 28.52 | 6.38 |
-| 14 | DE | 64.58 | 559.77 | 559.77 | 582.9 | 23.13 | 100% | 67.56 | 25.76 | 6.22 |
-| 15 | DE | 65.37 | 495.07 | 495.07 | 526.71 | 31.64 | 100% | 67.08 | 22.95 | 7.00 |
-| 16 | FR | 63.58 | 470.99 | 470.99 | 526.0 | 55.02 | 100% | 67.03 | 25.97 | 7.47 |
-| 17 | NL | 63.11 | 509.55 | 509.55 | 557.01 | 47.46 | 100% | 66.51 | 25.23 | 6.12 |
-| 18 | TR | 60.61 | 587.59 | 587.59 | 637.85 | 50.26 | 100% | 64.39 | 23.39 | 5.74 |
-| 19 | ES | 61.24 | 673.87 | 673.87 | 699.94 | 26.07 | 100% | 63.95 | 21.27 | 4.96 |
-| 20 | GB | 58.46 | 526.54 | 526.54 | 627.26 | 100.72 | 100% | 62.73 | 22.41 | 6.91 |
-| 21 | ES | 54.35 | 541.3 | 541.3 | 725.62 | 184.32 | 100% | 62.59 | 29.93 | 9.27 |
-| 22 | SE | 54.44 | 642.03 | 642.03 | 761.3 | 119.27 | 100% | 60.29 | 22.32 | 5.23 |
-| 23 | DE | 66.24 | 511.83 | 511.83 | 533.21 | 21.38 | 100% | 55.02 | 6.18 | 7.25 |
-| 24 | GB | 65.15 | 454.7 | 454.7 | 499.56 | 44.86 | 100% | 54.44 | 6.23 | 7.08 |
-| 25 | RO | 62.48 | 687.01 | 687.01 | 702.51 | 15.5 | 100% | 51.95 | 5.66 | 3.28 |
+| 1 | FR | 70.43 | 391.76 | 391.76 | 412.85 | 21.09 | 100% | 77.69 | 77.49 | 11.18 |
+| 2 | NL | 68.86 | 435.02 | 435.02 | 455.87 | 20.85 | 100% | 76.34 | 70.44 | 3.47 |
+| 3 | FR | 74.06 | 373.8 | 373.8 | 377.98 | 4.18 | 100% | 75.85 | 36.57 | 9.11 |
+| 4 | NL | 71.13 | 375.6 | 375.6 | 396.32 | 20.72 | 100% | 74.49 | 38.85 | 9.73 |
+| 5 | NL | 69.71 | 397.92 | 397.92 | 422.34 | 24.42 | 100% | 73.01 | 35.36 | 8.36 |
+| 6 | CH | 70.70 | 411.28 | 411.28 | 425.95 | 14.68 | 100% | 73.00 | 32.46 | 8.39 |
+| 7 | CZ | 70.78 | 464.65 | 464.65 | 468.41 | 3.76 | 100% | 72.89 | 31.78 | 7.86 |
+| 8 | NL | 68.29 | 432.54 | 432.54 | 458.0 | 25.46 | 100% | 71.90 | 34.10 | 7.19 |
+| 9 | DE | 68.93 | 414.88 | 414.88 | 440.3 | 25.42 | 100% | 71.89 | 32.24 | 7.74 |
+| 10 | DE | 61.36 | 527.48 | 527.48 | 587.65 | 60.17 | 100% | 71.45 | 64.54 | 8.92 |
+| 11 | TR | 69.76 | 518.02 | 518.02 | 518.28 | 0.27 | 100% | 70.93 | 26.62 | 6.66 |
+| 12 | ES | 67.83 | 471.32 | 471.32 | 490.75 | 19.43 | 100% | 70.35 | 28.66 | 7.26 |
+| 13 | DE | 67.65 | 392.96 | 392.96 | 435.16 | 42.2 | 100% | 70.32 | 28.94 | 8.79 |
+| 14 | DE | 66.51 | 519.8 | 519.8 | 537.78 | 17.98 | 100% | 70.18 | 31.12 | 6.80 |
+| 15 | NL | 65.58 | 390.3 | 390.3 | 454.64 | 64.33 | 100% | 69.70 | 31.46 | 8.04 |
+| 16 | DE | 64.20 | 438.58 | 438.58 | 498.72 | 60.14 | 100% | 69.13 | 32.60 | 8.01 |
+| 17 | SE | 66.87 | 594.85 | 594.85 | 598.48 | 3.63 | 100% | 68.97 | 25.88 | 6.13 |
+| 18 | FR | 61.58 | 387.49 | 387.49 | 514.04 | 126.55 | 100% | 68.02 | 34.78 | 7.84 |
+| 19 | NL | 59.11 | 561.31 | 561.31 | 637.46 | 76.15 | 100% | 65.64 | 30.72 | 7.34 |
+| 20 | PL | 61.65 | 612.88 | 612.88 | 647.49 | 34.61 | 100% | 65.28 | 24.16 | 6.96 |
+| 21 | PL | 61.79 | 591.99 | 591.99 | 630.05 | 38.07 | 100% | 59.41 | 12.65 | 11.49 |
 
 ## Per-subscription statistics
 
 | Subscription | Fetched | Unique | Alive | Gemini | Final | Rate | Status |
 |---|---:|---:|---:|---:|---:|---:|---|
-| 0xRadikal/anytls.txt | 1 | 1 | 0 | 0 | 0 | 0.0% | OK |
-| wiki/anytls.txt | 24 | 24 | 1 | 0 | 0 | 0.0% | OK |
-| hamedcode/top100.txt | 77 | 22 | 5 | 1 | 1 | 4.5% | OK |
-| rtwo2/top.txt | 554 | 149 | 70 | 10 | 8 | 5.4% | OK |
-| pourih/verified.txt | 803 | 41 | 31 | 5 | 4 | 9.8% | OK |
-| miladtahanian/sub.txt | 178 | 64 | 3 | 0 | 0 | 0.0% | OK |
-| R3ZARAHIMI/Original-Configs.txt | 115 | 30 | 5 | 2 | 1 | 3.3% | OK |
-| roosterkid/V2RAY_RAW.txt | 67 | 0 | 0 | 0 | 0 | 0.0% | OK |
-| MahanKenway/vless.txt | 128 | 60 | 0 | 0 | 0 | 0.0% | OK |
-| iampedii/base64.txt | 562 | 25 | 15 | 3 | 1 | 4.0% | OK |
-| Au1rxx/v2ray-base64.txt | 1656 | 23 | 8 | 0 | 0 | 0.0% | OK |
-| 0xRadikal/configs.txt | 2017 | 68 | 30 | 4 | 3 | 4.4% | OK |
-| cdn.jsdelivr.net/configs_base64.txt | 8102 | 489 | 7 | 1 | 1 | 0.2% | OK |
-| F0rc3Run/proxies.txt | 213 | 2 | 2 | 0 | 0 | 0.0% | OK |
-| ermaozi/v2ray.txt | 248 | 75 | 0 | 0 | 0 | 0.0% | OK |
-| ninjastrikers/all.txt | 2210 | 142 | 5 | 2 | 1 | 0.7% | OK |
-| Farid-Karimi/mixed_iran.txt | 283 | 29 | 3 | 0 | 0 | 0.0% | OK |
-| liketolivefree/sub.txt | 181 | 49 | 19 | 3 | 1 | 2.0% | OK |
-| radarhub.top/vless.txt | 1360 | 740 | 175 | 3 | 0 | 0.0% | OK |
-| mheidari98/vless | 7866 | 3590 | 91 | 7 | 3 | 0.1% | OK |
-| hamedcode/vless.txt | 6143 | 248 | 10 | 0 | 0 | 0.0% | OK |
-| sakha1370/all_valid_proxies.txt | 4721 | 632 | 43 | 2 | 1 | 0.2% | OK |
+| 0xRadikal/anytls.txt | 0 | 0 | 0 | 0 | 0 | 0.0% | HTTP 404 |
+| wiki/anytls.txt | 26 | 26 | 1 | 0 | 0 | 0.0% | OK |
+| hamedcode/top100.txt | 62 | 18 | 6 | 1 | 1 | 5.6% | OK |
+| rtwo2/top.txt | 556 | 138 | 58 | 9 | 7 | 5.1% | OK |
+| pourih/verified.txt | 1084 | 208 | 41 | 3 | 1 | 0.5% | OK |
+| miladtahanian/sub.txt | 152 | 31 | 7 | 0 | 0 | 0.0% | OK |
+| R3ZARAHIMI/Original-Configs.txt | 127 | 27 | 8 | 3 | 1 | 3.7% | OK |
+| roosterkid/V2RAY_RAW.txt | 57 | 1 | 0 | 0 | 0 | 0.0% | OK |
+| MahanKenway/vless.txt | 129 | 60 | 0 | 0 | 0 | 0.0% | OK |
+| iampedii/base64.txt | 747 | 11 | 4 | 3 | 3 | 27.3% | OK |
+| Au1rxx/v2ray-base64.txt | 1649 | 20 | 6 | 0 | 0 | 0.0% | OK |
+| 0xRadikal/configs.txt | 2095 | 47 | 23 | 3 | 2 | 4.3% | OK |
+| cdn.jsdelivr.net/configs_base64.txt | 8320 | 501 | 6 | 0 | 0 | 0.0% | OK |
+| F0rc3Run/proxies.txt | 358 | 1 | 1 | 0 | 0 | 0.0% | OK |
+| ermaozi/v2ray.txt | 271 | 84 | 0 | 0 | 0 | 0.0% | OK |
+| ninjastrikers/all.txt | 2210 | 151 | 2 | 1 | 1 | 0.7% | OK |
+| Farid-Karimi/mixed_iran.txt | 361 | 29 | 4 | 1 | 0 | 0.0% | OK |
+| liketolivefree/sub.txt | 181 | 49 | 7 | 2 | 0 | 0.0% | OK |
+| radarhub.top/vless.txt | 541 | 127 | 9 | 0 | 0 | 0.0% | OK |
+| mheidari98/vless | 8433 | 4225 | 65 | 9 | 5 | 0.1% | OK |
+| hamedcode/vless.txt | 6185 | 261 | 6 | 1 | 0 | 0.0% | OK |
+| sakha1370/all_valid_proxies.txt | 4721 | 629 | 26 | 1 | 0 | 0.0% | OK |
 
 ## Status
 
